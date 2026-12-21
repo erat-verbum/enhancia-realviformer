@@ -43,44 +43,77 @@ class SpyNet(nn.Module):
         tensor_output = (tensor_input - self.mean) / self.std
         return tensor_output
 
-    def process(self, ref, supp):
-        flow = []
-        W = ref.shape[-1]
+    def build_levels(self, frames):
+        """Build the normalized image pyramid for a batch of frames [N,C,H,W]."""
+        W = frames.shape[-1]
+        levels = [self.preprocess(frames)]
+        r = 5 if W > 2**5 else int(math.log2(W) - 1)
+        for _ in range(r):
+            levels.append(
+                F.avg_pool2d(
+                    input=levels[-1], kernel_size=2, stride=2, count_include_pad=False
+                )
+            )
+        levels.reverse()
+        return levels
 
-        ref = [self.preprocess(ref)]
-        supp = [self.preprocess(supp)]
-        
-        
-        r = 5 if W > 2**5 else int(math.log2(W) -1)
-        # print(W,r)
-
-        for level in range(r):
-            # print(ref[0].size())
-            ref.insert(0, F.avg_pool2d(input=ref[0], kernel_size=2, stride=2, count_include_pad=False))
-            supp.insert(0, F.avg_pool2d(input=supp[0], kernel_size=2, stride=2, count_include_pad=False))
-
-        flow = ref[0].new_zeros(
-            [ref[0].size(0), 2,
-             int(math.floor(ref[0].size(2) / 2.0)),
-             int(math.floor(ref[0].size(3) / 2.0))])
-        
-        
-
-        for level in range(len(ref)):
-            upsampled_flow = F.interpolate(input=flow, scale_factor=2, mode='bilinear', align_corners=True) * 2.0
-
-            if upsampled_flow.size(2) != ref[level].size(2):
+    def run_levels(self, ref_levels, supp_levels):
+        """Run SpyNet's coarse-to-fine process on precomputed pyramids."""
+        flow = ref_levels[0].new_zeros(
+            [ref_levels[0].size(0), 2,
+             int(math.floor(ref_levels[0].size(2) / 2.0)),
+             int(math.floor(ref_levels[0].size(3) / 2.0))])
+        for level in range(len(ref_levels)):
+            upsampled_flow = F.interpolate(
+                input=flow, scale_factor=2, mode='bilinear', align_corners=True
+            ) * 2.0
+            rl = ref_levels[level]
+            sl = supp_levels[level]
+            if upsampled_flow.size(2) != rl.size(2):
                 upsampled_flow = F.pad(input=upsampled_flow, pad=[0, 0, 0, 1], mode='replicate')
-            if upsampled_flow.size(3) != ref[level].size(3):
+            if upsampled_flow.size(3) != rl.size(3):
                 upsampled_flow = F.pad(input=upsampled_flow, pad=[0, 1, 0, 0], mode='replicate')
-
             flow = self.basic_module[level](torch.cat([
-                ref[level],
+                rl,
                 flow_warp(
-                    supp[level], upsampled_flow.permute(0, 2, 3, 1), interp_mode='bilinear', padding_mode='border'),
+                    sl, upsampled_flow.permute(0, 2, 3, 1),
+                    interp_mode='bilinear', padding_mode='border'),
                 upsampled_flow
             ], 1)) + upsampled_flow
+        return flow
 
+    def process(self, ref, supp):
+        return self.run_levels(self.build_levels(ref), self.build_levels(supp))
+
+    def forward_sequence(self, x):
+        """Estimate flows for every consecutive pair in x [B,T,C,H,W].
+
+        Each frame's resize/preprocess/pyramid is computed once and reused as
+        both ``supp`` and ``ref`` of adjacent pairs.
+        """
+        B, T, C, H, W = x.shape
+        if T < 2:
+            return x.new_zeros((B, 0, 2, H, W))
+        h_floor = math.floor(math.ceil(H / 32.0) * 32.0)
+        w_floor = math.floor(math.ceil(W / 32.0) * 32.0)
+        frames = F.interpolate(
+            input=x.reshape(B * T, C, H, W),
+            size=(h_floor, w_floor), mode='bilinear', align_corners=False,
+        )
+        levels = self.build_levels(frames)
+        P = B * (T - 1)
+        ref_levels = []
+        supp_levels = []
+        for lv in levels:
+            hl, wl = lv.shape[-2], lv.shape[-1]
+            lv = lv.reshape(B, T, C, hl, wl)
+            ref_levels.append(lv[:, 1:].reshape(P, C, hl, wl))
+            supp_levels.append(lv[:, :-1].reshape(P, C, hl, wl))
+        flow = self.run_levels(ref_levels, supp_levels)
+        flow = F.interpolate(input=flow, size=(H, W), mode='bilinear', align_corners=False)
+        flow = flow.reshape(B, T - 1, 2, H, W)
+        flow[:, :, 0].mul_(float(W) / float(w_floor))
+        flow[:, :, 1].mul_(float(H) / float(h_floor))
         return flow
 
     def forward(self, ref, supp):

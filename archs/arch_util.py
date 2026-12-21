@@ -11,6 +11,8 @@ from torch.nn.modules.batchnorm import _BatchNorm
 from einops import rearrange
 import numbers
 
+from .triton_ops import triton_flow_warp
+
 
 @torch.no_grad() # @ is a decorator, which takes the decorated function as the argument of the function after @
 def default_init_weights(module_list, scale=1, bias_fill=0, **kwargs):
@@ -112,6 +114,25 @@ class Upsample(nn.Sequential):
         super(Upsample, self).__init__(*m)
 
 
+_WARP_GRID_CACHE = {}
+
+
+def _warp_base_grid(h, w, device):
+    """Return the cached float32 pixel-coordinate grid [1,h,w,2] (x,y)."""
+    key = (h, w, device.type, device.index)
+    grid = _WARP_GRID_CACHE.get(key)
+    if grid is None:
+        gy, gx = torch.meshgrid(
+            torch.arange(0, h, device=device, dtype=torch.float32),
+            torch.arange(0, w, device=device, dtype=torch.float32),
+            indexing='ij',
+        )
+        grid = torch.stack((gx, gy), 2).unsqueeze(0)
+        grid.requires_grad = False
+        _WARP_GRID_CACHE[key] = grid
+    return grid
+
+
 def flow_warp(x, flow, interp_mode='bilinear', padding_mode='zeros', align_corners=True):
     """Warp an image or feature map with optical flow.
 
@@ -129,11 +150,12 @@ def flow_warp(x, flow, interp_mode='bilinear', padding_mode='zeros', align_corne
         Tensor: Warped image or feature map.
     """
     assert x.size()[-2:] == flow.size()[1:3]
+    if interp_mode == 'bilinear' and align_corners:
+        fused = triton_flow_warp(x, flow, padding_mode)
+        if fused is not None:
+            return fused
     _, _, h, w = x.size()
-    # create mesh grid
-    grid_y, grid_x = torch.meshgrid(torch.arange(0, h).type_as(x), torch.arange(0, w).type_as(x))
-    grid = torch.stack((grid_x, grid_y), 2).float()  # W(x), H(y), 2 current position 
-    grid.requires_grad = False
+    grid = _warp_base_grid(h, w, x.device)
 
     vgrid = grid + flow # for all n batches do the same  current position --> warped position
     # scale grid to [-1,1]
@@ -416,19 +438,20 @@ class Attention(nn.Module):
         q = self.q(y)
            
         
-        q = rearrange(q, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
-        k = rearrange(k, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
-        v = rearrange(v, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
+        c = q.shape[1] // self.num_heads
+        q = q.reshape(b, self.num_heads, c, h * w)
+        k = k.reshape(b, self.num_heads, c, h * w)
+        v = v.reshape(b, self.num_heads, v.shape[1] // self.num_heads, h * w)
 
-        q = torch.nn.functional.normalize(q, dim=-1)
-        k = torch.nn.functional.normalize(k, dim=-1)
-
-        attn = (q @ k.transpose(-2, -1)) * self.temperature # c_q, c_kv (64, 32)
+        nq = torch.linalg.vector_norm(q, dim=-1, keepdim=True).clamp_min(1e-12)
+        nk = torch.linalg.vector_norm(k, dim=-1, keepdim=True).clamp_min(1e-12)
+        attn = torch.matmul(q, k.transpose(-2, -1))
+        scale = (nq.reciprocal() * nk.reciprocal().transpose(-2, -1)) * self.temperature
+        attn = (attn * scale).to(q.dtype)
         attn = attn.softmax(dim=-1)
 
         out = (attn @ v)
-        
-        out = rearrange(out, 'b head c (h w) -> b (head c) h w', head=self.num_heads, h=h, w=w)
+        out = out.reshape(b, self.num_heads * c, h, w)
 
         out = self.project_out(out) # (b, 64, h, w)
         return out
@@ -512,19 +535,21 @@ class CrossChannelAttention(nn.Module):
         # c_q = y.size(1)
         q = self.q(x)
            
-        q = rearrange(q, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
-        k = rearrange(k, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
-        v = rearrange(v, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
-        
-        q = torch.nn.functional.normalize(q, dim=-1)
-        k = torch.nn.functional.normalize(k, dim=-1)
+        c = q.shape[1] // self.num_heads
+        q = q.reshape(b, self.num_heads, c, h * w)
+        k = k.reshape(b, self.num_heads, c, h * w)
+        v = v.reshape(b, self.num_heads, v.shape[1] // self.num_heads, h * w)
 
-        attn = (q @ k.transpose(-2, -1)) * self.temperature
-        
+        nq = torch.linalg.vector_norm(q, dim=-1, keepdim=True).clamp_min(1e-12)
+        nk = torch.linalg.vector_norm(k, dim=-1, keepdim=True).clamp_min(1e-12)
+        attn = torch.matmul(q, k.transpose(-2, -1))
+        scale = (nq.reciprocal() * nk.reciprocal().transpose(-2, -1)) * self.temperature
+        attn = (attn * scale).to(q.dtype)
+
         attn = attn.softmax(dim=-1)
         out = (attn @ v)
 
-        out = rearrange(out, 'b head c (h w) -> b (head c) h w', head=self.num_heads, h=h, w=w)
+        out = out.reshape(b, self.num_heads * c, h, w)
 
         out = self.project_out(out) # (b, 64, h, w)
         if return_attn:

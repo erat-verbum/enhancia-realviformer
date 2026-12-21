@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from math import gcd, lcm
@@ -59,7 +60,13 @@ import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
 from archs.arch_util import flow_warp  # noqa: E402
-from archs.realviformer_arch import RealViformer  # noqa: E402
+from archs.realviformer_arch import RealViformer, scale_qk_convs  # noqa: E402
+from archs.triton_ops import (  # noqa: E402
+    finalize_output,
+    make_base_tables,
+    set_prefer_channels_last,
+    triton_available,
+)
 
 MODE_SUFFIX = {
     "4x": "_realviformer_upscale_4x",
@@ -591,6 +598,7 @@ def ffmpeg_frame_chunks(
     on_decode_error=None,
     start_frame: int = 0,
     max_frames: int | None = None,
+    seek_time: float | None = None,
 ):
     """Yield compact [1,F,3,H,W] uint8 RGB tensors at the native active size."""
     fps_text = f"{media.fps.numerator}/{media.fps.denominator}"
@@ -612,9 +620,15 @@ def ffmpeg_frame_chunks(
     filters.append("format=rgb24")
     filters.append(f"crop={geom.crop_w}:{geom.crop_h}:{geom.crop_x}:{geom.crop_y}")
     vf = ",".join(filters)
-    err_log = temp_dir / f"ffmpeg_decode_{start_frame}.log"
-    cmd = [
-        "ffmpeg", "-y", "-v", "error", "-nostdin", "-i", str(input_path),
+    err_log = temp_dir / (
+        f"ffmpeg_decode_{start_frame}.log"
+        if seek_time is None else f"ffmpeg_decode_seek_{seek_time:.3f}.log"
+    )
+    cmd = ["ffmpeg", "-y", "-v", "error", "-nostdin"]
+    if seek_time is not None:
+        cmd += ["-ss", f"{seek_time:.6f}"]
+    cmd += [
+        "-i", str(input_path),
         "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf,
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
@@ -678,6 +692,121 @@ def ffmpeg_frame_chunks(
         err_file.close()
         if proc.returncode not in (0, None) and on_decode_error is not None:
             on_decode_error(_decode_stderr_text(err_log))
+
+
+_KEYFRAME_CACHE: dict[tuple[str, int], list[tuple[int, float]]] = {}
+
+
+def _video_keyframes(input_path: Path) -> list[tuple[int, float]]:
+    key = (str(input_path), input_path.stat().st_size)
+    cached = _KEYFRAME_CACHE.get(key)
+    if cached is not None:
+        return cached
+    raw = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "packet=pts_time,flags", "-of", "json",
+        str(input_path),
+    ], text=True)
+    packets = json.loads(raw).get("packets", [])
+    result: list[tuple[int, float]] = []
+    for index, packet in enumerate(packets):
+        if "K" in str(packet.get("flags", "")):
+            try:
+                result.append((index, float(packet.get("pts_time"))))
+            except (TypeError, ValueError):
+                pass
+    _KEYFRAME_CACHE[key] = result
+    return result
+
+
+def _keyframe_seek_time(input_path: Path, target_frame: int,
+                        min_pre_roll: int = 16) -> float | None:
+    """Choose an input-seek timestamp at or before target_frame pre-roll."""
+    if target_frame <= 0:
+        return None
+    keyframes = _video_keyframes(input_path)
+    if not keyframes:
+        return None
+    cutoff = max(0, target_frame - min_pre_roll)
+    before_cutoff = [kf for kf in keyframes if kf[0] <= cutoff]
+    if before_cutoff:
+        idx, pts = before_cutoff[-1]
+    else:
+        before_target = [kf for kf in keyframes if kf[0] <= target_frame]
+        if not before_target:
+            return None
+        idx, pts = before_target[-1]
+    if idx <= 0 or idx >= target_frame:
+        return None
+    return pts
+
+
+def _open_aligned_seek_stream(
+    input_path: Path,
+    media: MediaInfo,
+    geom: Geometry,
+    layout: Layout,
+    temp_dir: Path,
+    key_time: float,
+    prev_active_u8: torch.Tensor,
+    on_decode_error=None,
+    max_scan_frames: int = 256,
+):
+    """Open ffmpeg at a keyframe and drop frames through prev_active_u8.
+
+    This aligns the remainder of the stream to the exact saved frame boundary
+    despite container/fps/bwdif seek behavior.  The next yielded frame is the
+    first frame after ``prev_active_u8``.
+    """
+    raw = ffmpeg_frame_chunks(
+        input_path, media, geom, layout, temp_dir,
+        chunk_frames=FLOW_CHUNK_FRAMES,
+        on_decode_error=on_decode_error,
+        start_frame=0,
+        max_frames=None,
+        seek_time=key_time,
+    )
+    buffered = []
+    found = False
+    seen = 0
+    try:
+        for batch in raw:
+            n = int(batch.shape[1])
+            for j in range(n):
+                seen += 1
+                if torch.equal(batch[0, j], prev_active_u8):
+                    tail = batch[:, j + 1:]
+                    if int(tail.shape[1]) > 0:
+                        buffered.append(tail)
+                    found = True
+                    break
+            if found or seen >= max_scan_frames:
+                break
+    except BaseException:
+        try:
+            raw.close()
+        except Exception:
+            pass
+        raise
+    if not found:
+        try:
+            raw.close()
+        except Exception:
+            pass
+        raise RuntimeError("seek alignment failed")
+
+    def aligned_gen():
+        try:
+            for item in buffered:
+                yield item
+            yield from raw
+        finally:
+            try:
+                raw.close()
+            except Exception:
+                pass
+
+    return aligned_gen()
 
 
 class _PrefetchChunks:
@@ -795,6 +924,9 @@ class AV1Writer:
         self.error: BaseException | None = None
         self._aborted = False
         self._closed = False
+        self._ring_size = 4
+        self._free_slots: queue.Queue = queue.Queue()
+        self._ring_ready = False
         self.thread = threading.Thread(target=self._writer_loop, daemon=True)
         self.thread.start()
 
@@ -839,7 +971,13 @@ class AV1Writer:
                     break
                 if self.stop_event.is_set():
                     break
-                payload, frames = item
+                if len(item) == 4:
+                    payload, frames, event, slot = item
+                else:
+                    payload, frames = item
+                    event, slot = None, None
+                if event is not None:
+                    event.synchronize()
                 if self.proc is None:
                     self._start()
                 try:
@@ -862,6 +1000,11 @@ class AV1Writer:
                             f"AV1 encoder pipe closed: {self._stderr_text()}"
                         ) from exc
                     raise
+                if slot is not None:
+                    try:
+                        self._free_slots.put_nowait(slot)
+                    except queue.Full:
+                        pass
                 self.total_frames += frames
                 self.ui.update(
                     frames=self.progress_base + self.total_frames,
@@ -873,19 +1016,75 @@ class AV1Writer:
                     exc if isinstance(exc, RuntimeError) else RuntimeError(str(exc))
                 )
 
-    def _enqueue(self, payload, frames: int) -> None:
+    def _enqueue(self, payload, frames: int, event=None, slot=None) -> None:
         if self._closed:
             raise RuntimeError("AV1 writer is closed")
+        while True:
+            if self.error is not None:
+                if slot is not None:
+                    self._free_slots.put_nowait(slot)
+                raise self.error
+            if self.stop_event.is_set():
+                if slot is not None:
+                    self._free_slots.put_nowait(slot)
+                raise RuntimeError("AV1 writer is aborted")
+            try:
+                self.queue.put((payload, int(frames), event, slot), timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def _ensure_ring(self, device: torch.device) -> None:
+        if self._ring_ready:
+            return
+        self._ring_ready = True
+        shape = (self.layout.model_out_h, self.layout.model_out_w, 3)
+        for _ in range(self._ring_size):
+            slot = torch.empty(shape, dtype=torch.uint16, pin_memory=True)
+            self._free_slots.put(slot)
+
+    def _acquire_slot(self):
         while True:
             if self.error is not None:
                 raise self.error
             if self.stop_event.is_set():
                 raise RuntimeError("AV1 writer is aborted")
             try:
-                self.queue.put((payload, int(frames)), timeout=0.1)
-                return
-            except queue.Full:
+                return self._free_slots.get(timeout=0.1)
+            except queue.Empty:
                 continue
+
+    def append_quantized_gpu(self, frame) -> None:
+        """Queue an already quantized uint16 NHWC [H,W,3] GPU frame."""
+        if (frame.shape[0], frame.shape[1], frame.shape[2]) != (
+            self.layout.model_out_h, self.layout.model_out_w, 3
+        ):
+            raise ValueError(
+                f"Unexpected quantized output shape {tuple(frame.shape)}"
+            )
+        if frame.dtype != torch.uint16:
+            raise ValueError(f"Expected uint16 quantized frame, got {frame.dtype}")
+        start = self.seen_frames
+        self.seen_frames += 1
+        if start < self.skip_frames:
+            return
+        if not frame.is_cuda:
+            cpu = frame.contiguous().to(device="cpu")
+            self._enqueue(cpu, 1)
+            return
+        self._ensure_ring(frame.device)
+        slot = self._acquire_slot()
+        try:
+            slot.copy_(frame, non_blocking=True)
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(frame.device))
+            self._enqueue(slot, 1, event=event, slot=slot)
+        except BaseException:
+            try:
+                self._free_slots.put_nowait(slot)
+            except queue.Full:
+                pass
+            raise
 
     def append_frame_gpu(self, frame) -> None:
         """Convert one GPU/CPU [1,3,H,W] or [3,H,W] RGB [0,1] frame to RGB48."""
@@ -909,17 +1108,37 @@ class AV1Writer:
         if start < self.skip_frames:
             return
         value = value.detach().to(torch.float32)
-        value = (
-            value.clamp_(0.0, 1.0)
-            .mul_(65535.0)
-            .round_()
-            .clamp_(0.0, 65535.0)
+        q = (
+            value.clamp(0.0, 1.0)
+            .mul(65535.0)
+            .round()
             .to(torch.uint16)
             .permute(1, 2, 0)
             .contiguous()
         )
-        cpu = value.to(device="cpu", non_blocking=False)
-        self._enqueue(cpu, 1)
+        if q.is_cuda:
+            self.append_quantized_gpu_after_seen(q)
+        else:
+            self._enqueue(q, 1)
+
+    def append_quantized_gpu_after_seen(self, frame) -> None:
+        """Like append_quantized_gpu but without advancing seen_frames."""
+        if not frame.is_cuda:
+            self._enqueue(frame.contiguous().to(device="cpu"), 1)
+            return
+        self._ensure_ring(frame.device)
+        slot = self._acquire_slot()
+        try:
+            slot.copy_(frame, non_blocking=True)
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(frame.device))
+            self._enqueue(slot, 1, event=event, slot=slot)
+        except BaseException:
+            try:
+                self._free_slots.put_nowait(slot)
+            except queue.Full:
+                pass
+            raise
 
     def _cleanup_proc(self, *, terminate: bool = False) -> int | None:
         proc = self.proc
@@ -1045,7 +1264,8 @@ class AV1Writer:
 # RealViformer model and streaming recurrent inference
 # ---------------------------------------------------------------------------
 
-def load_model(weights_path: Path, device: torch.device) -> RealViformer:
+def load_model(weights_path: Path, device: torch.device,
+               fp16: bool = True) -> RealViformer:
     if not weights_path.is_file():
         raise FileNotFoundError(f"RealViformer weights not found: {weights_path}")
     model = RealViformer(
@@ -1065,11 +1285,29 @@ def load_model(weights_path: Path, device: torch.device) -> RealViformer:
     state = checkpoint.get("params_ema", checkpoint.get("params", checkpoint))
     model.load_state_dict(state, strict=False)
     model.to(device).eval()
+    if fp16:
+        model.half()
+        # Keep SPyNet's image normalization constants in fp32 to match the
+        # reference preprocessing without extra casts in the model convs.
+        model.spynet.mean = model.spynet.mean.float()
+        model.spynet.std = model.spynet.std.float()
+        scale_qk_convs(model, 0.015625)
     return model
 
 
+def _reduce_concat_conv(module: torch.nn.Conv2d, a: torch.Tensor,
+                        b: torch.Tensor) -> torch.Tensor:
+    """Apply a 1x1 conv to cat([a,b]) without materializing the concat."""
+    w = module.weight
+    ca = a.shape[1]
+    out = F.conv2d(a, w[:, :ca], module.bias)
+    out2 = F.conv2d(b, w[:, ca:])
+    out.add_(out2)
+    return out
+
+
 def step_frame(model: RealViformer, x_i: torch.Tensor, feat_prop: torch.Tensor | None,
-               flow: torch.Tensor | None):
+               flow: torch.Tensor | None, return_prebase: bool = False):
     b, c, h, w = x_i.shape
     if feat_prop is None:
         feat_prop = x_i.new_zeros(b, model.num_feat, h, w)
@@ -1082,9 +1320,9 @@ def step_frame(model: RealViformer, x_i: torch.Tensor, feat_prop: torch.Tensor |
     out_enc_level2 = model.encoder_level2(model.down1_2(out_enc_level1))
     latent = model.latent(model.down2_3(out_enc_level2))
 
-    inp_dec_level2 = model.up3_2(latent)
-    inp_dec_level2 = torch.cat([inp_dec_level2, out_enc_level2], 1)
-    inp_dec_level2 = model.reduce_chan_level2(inp_dec_level2)
+    inp_dec_level2 = _reduce_concat_conv(
+        model.reduce_chan_level2, model.up3_2(latent), out_enc_level2
+    )
     out_dec_level2 = model.decoder_level2(inp_dec_level2)
 
     inp_dec_level1 = model.up2_1(out_dec_level2)
@@ -1097,6 +1335,8 @@ def step_frame(model: RealViformer, x_i: torch.Tensor, feat_prop: torch.Tensor |
     out = model.lrelu(model.pixel_shuffle(model.upconv2(out)))
     out = model.lrelu(model.conv_hr(out))
     out = model.conv_last(out)
+    if return_prebase:
+        return out, feat_prop
     out = out + F.interpolate(x_i, scale_factor=4, mode="bilinear", align_corners=False)
     return out, feat_prop
 
@@ -1107,8 +1347,7 @@ class _CompiledStep(torch.nn.Module):
         self.model = model
 
     def forward(self, x_i: torch.Tensor, feat_prop: torch.Tensor, flow: torch.Tensor):
-        out, feat = step_frame(self.model, x_i, feat_prop, flow)
-        return out, feat
+        return step_frame(self.model, x_i, feat_prop, flow, return_prebase=True)
 
 
 def _warmup_compile_step(
@@ -1117,9 +1356,11 @@ def _warmup_compile_step(
     in_h: int,
     in_w: int,
     fp16: bool,
+    compile_mode: str = "default",
 ) -> tuple[float, torch.nn.Module]:
     wrapper = _CompiledStep(model).to(device).eval()
-    compiled = torch.compile(wrapper, mode="default")
+    set_prefer_channels_last(compile_mode != "default")
+    compiled = torch.compile(wrapper, mode=compile_mode)
     autocast_dtype = torch.float16 if fp16 else None
     ctx_enabled = autocast_dtype is not None
     with torch.inference_mode():
@@ -1132,11 +1373,93 @@ def _warmup_compile_step(
             torch.cuda.synchronize(device)
             t0 = time.time()
             compiled(xw, feat, flow)
+            for _ in range(2):
+                compiled(xw, feat, flow)
             torch.cuda.synchronize(device)
             compile_seconds = time.time() - t0
     del xw, seq, flow, feat
     torch.cuda.empty_cache()
     return compile_seconds, compiled
+
+
+def _try_capture_cuda_graph(
+    compiled: torch.nn.Module,
+    model: RealViformer,
+    layout: Layout,
+    device: torch.device,
+    fp16: bool,
+):
+    """Capture the compiled per-frame step with static buffers, if available."""
+    if device.type != "cuda":
+        return None
+    in_h, in_w = layout.model_h, layout.model_w
+    feat_dtype = torch.float16 if fp16 else torch.float32
+    static_x = torch.zeros(1, 3, in_h, in_w, device=device, dtype=torch.float32)
+    static_feat = torch.zeros(1, model.num_feat, in_h, in_w, device=device, dtype=feat_dtype)
+    static_flow = torch.zeros(1, 2, in_h, in_w, device=device, dtype=torch.float32)
+    autocast_dtype = torch.float16 if fp16 else torch.float32
+    stream = torch.cuda.Stream(device=device)
+    try:
+        torch.cuda.synchronize(device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            with torch.inference_mode(), torch.autocast(
+                "cuda", dtype=autocast_dtype, enabled=fp16
+            ):
+                for _ in range(3):
+                    compiled(static_x, static_feat, static_flow)
+        torch.cuda.current_stream(device).wait_stream(stream)
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with torch.inference_mode(), torch.autocast(
+                "cuda", dtype=autocast_dtype, enabled=fp16
+            ):
+                static_out, static_feat_out = compiled(
+                    static_x, static_feat, static_flow
+                )
+        torch.cuda.synchronize(device)
+        return _GraphRunner(
+            graph, static_x, static_feat, static_flow,
+            static_out, static_feat_out, fp16,
+        )
+    except Exception as exc:
+        print(f"CUDA graph capture unavailable, using compiled step: {exc}",
+              flush=True)
+        try:
+            torch.cuda.synchronize(device)
+        except Exception:
+            pass
+        return None
+
+
+class _GraphRunner:
+    def __init__(self, graph, static_x, static_feat, static_flow,
+                 static_out, static_feat_out, fp16: bool):
+        self.graph = graph
+        self.static_x = static_x
+        self.static_feat = static_feat
+        self.static_flow = static_flow
+        self.static_out = static_out
+        self.static_feat_out = static_feat_out
+        self.fp16 = fp16
+
+    def __call__(self, x_i: torch.Tensor, feat_prop: torch.Tensor,
+                 flow: torch.Tensor):
+        self.static_x.copy_(x_i)
+        self.static_feat.copy_(feat_prop)
+        self.static_flow.copy_(flow)
+        self.graph.replay()
+        return self.static_out, self.static_feat_out
+
+
+class _SpyNetSequence(torch.nn.Module):
+    def __init__(self, spynet):
+        super().__init__()
+        self.spynet = spynet
+
+    def forward(self, x: torch.Tensor):
+        return self.spynet.forward_sequence(x)
 
 
 @dataclass
@@ -1145,6 +1468,27 @@ class ModelRuntime:
     compiled_step: torch.nn.Module | None
     device: torch.device
     fp16: bool
+    graph_step: object | None = None
+    base_tables: tuple[torch.Tensor, ...] | None = None
+    compiled_spynet: torch.nn.Module | None = None
+
+
+def _compute_flows(runtime: ModelRuntime, x: torch.Tensor) -> torch.Tensor:
+    """Estimate flows for consecutive frames, using compiled SPyNet if set."""
+    n = int(x.shape[1])
+    if n < 2:
+        return runtime.model.get_flow(x)
+    compiled = runtime.compiled_spynet
+    if compiled is None or n > FLOW_CHUNK_FRAMES + 1:
+        return runtime.model.get_flow(x)
+    if n < FLOW_CHUNK_FRAMES + 1:
+        pad_n = FLOW_CHUNK_FRAMES + 1 - n
+        pad = x[:, -1:].expand(-1, pad_n, -1, -1, -1)
+        x_in = torch.cat([x, pad], dim=1)
+    else:
+        x_in = x
+    flows = compiled(x_in)
+    return flows[:, : n - 1]
 
 
 @torch.inference_mode()
@@ -1154,23 +1498,28 @@ def run_chunk_inference(
     batches,
     writer: AV1Writer,
     leadin_frames: int,
-) -> tuple[int, int]:
+    feat_prop: torch.Tensor | None = None,
+    prev_frame: torch.Tensor | None = None,
+) -> tuple[int, int, torch.Tensor | None, torch.Tensor | None]:
     """Stream one resumable chunk through RealViformer.
 
     `batches` yields [1,F,3,H,W] uint8 RGB tensors.  Flow estimation runs on
     chunks of F frames (plus the previous frame for continuity) while the
-    recurrent feature state carries continuously across the whole chunk.
-    Returns (frames_processed_including_leadin, frames_emitted_to_writer).
+    recurrent feature state carries continuously across the whole chunk and
+    across chunk boundaries when carried in by the caller.
+    Returns (frames_processed_including_leadin, frames_emitted_to_writer,
+    feat_prop, prev_frame).
     """
     model = runtime.model
     compiled_step = runtime.compiled_step
+    graph_step = runtime.graph_step
     device = runtime.device
     autocast_dtype = torch.float16 if runtime.fp16 else torch.float32
     ctx_enabled = runtime.fp16
-    feat_prop = None
-    prev_frame = None
     processed = 0
     emitted = 0
+    out_h, out_w = layout.model_out_h, layout.model_out_w
+    crop_y, crop_x = layout.pad_h * 4, layout.pad_w * 4
     with torch.autocast(device_type=device.type, dtype=autocast_dtype,
                         enabled=ctx_enabled):
         for batch_uint8 in batches:
@@ -1195,13 +1544,15 @@ def run_chunk_inference(
             seq = None
             if prev_frame is None:
                 if n > 1:
-                    flows = model.get_flow(batch)
+                    flows = _compute_flows(runtime, batch)
             else:
                 seq = torch.cat([prev_frame, batch], dim=1)
-                flows = model.get_flow(seq)
+                flows = _compute_flows(runtime, seq)
             had_prev = prev_frame is not None
             for j in range(n):
-                x_i = batch[:, j]
+                x_i = batch[0, j].unsqueeze(0)
+                if not x_i.is_contiguous():
+                    x_i = x_i.contiguous()
                 if not had_prev:
                     flow = None if j == 0 else flows[:, j - 1]
                 else:
@@ -1209,29 +1560,45 @@ def run_chunk_inference(
                 if compiled_step is not None and flow is not None:
                     if feat_prop is None:
                         raise RuntimeError("compiled step called before initial frame")
-                    out, feat_prop = compiled_step(
-                        x_i.clone(memory_format=torch.contiguous_format),
-                        feat_prop.contiguous(),
-                        flow.clone(memory_format=torch.contiguous_format),
-                    )
+                    if not flow.is_contiguous():
+                        flow = flow.contiguous()
+                    if graph_step is not None:
+                        conv_out, feat_prop = graph_step(x_i, feat_prop, flow)
+                    else:
+                        conv_out, feat_prop = compiled_step(
+                            x_i, feat_prop.contiguous(), flow
+                        )
                 else:
-                    out, feat_prop = step_frame(model, x_i, feat_prop, flow)
+                    conv_out, feat_prop = step_frame(
+                        model, x_i, feat_prop, flow, return_prebase=True
+                    )
                 processed += 1
                 if processed > leadin_frames:
-                    if layout.pad_w or layout.pad_h:
-                        out = out[..., layout.pad_h * 4:, layout.pad_w * 4:]
-                    if (out.shape[-2], out.shape[-1]) != (
-                            layout.model_out_h, layout.model_out_w):
-                        raise RuntimeError(
-                            f"Unexpected model output shape {tuple(out.shape)}; "
-                            f"expected 1x3x{layout.model_out_h}x{layout.model_out_w}"
+                    out_q = None
+                    if runtime.base_tables is not None and conv_out.is_cuda:
+                        out_q = finalize_output(
+                            conv_out, x_i, runtime.base_tables,
+                            crop_y, crop_x, out_h, out_w,
                         )
-                    writer.append_frame_gpu(out)
+                    if out_q is not None:
+                        writer.append_quantized_gpu(out_q)
+                    else:
+                        out = conv_out + F.interpolate(
+                            x_i, scale_factor=4, mode="bilinear",
+                            align_corners=False,
+                        )
+                        if layout.pad_w or layout.pad_h:
+                            out = out[..., crop_y:, crop_x:]
+                        if (out.shape[-2], out.shape[-1]) != (out_h, out_w):
+                            raise RuntimeError(
+                                f"Unexpected model output shape {tuple(out.shape)}; "
+                                f"expected 1x3x{out_h}x{out_w}"
+                            )
+                        writer.append_frame_gpu(out)
                     emitted += 1
             prev_frame = batch[:, -1:].contiguous()
             del batch, flows, seq
-    return processed, emitted
-
+    return processed, emitted, feat_prop, prev_frame
 
 # ---------------------------------------------------------------------------
 # Main pipeline run
@@ -1323,6 +1690,8 @@ def prepare_work_dir(
     # Fresh work directory.
     for path in work_dir.glob("chunk_*"):
         path.unlink(missing_ok=True)
+    (work_dir / "state.pt").unlink(missing_ok=True)
+    (work_dir / "state.pt.tmp").unlink(missing_ok=True)
     data = dict(identity)
     data.update({
         "version": 1,
@@ -1332,6 +1701,77 @@ def prepare_work_dir(
     })
     _atomic_write_json(manifest_path, data)
     return data, manifest_path
+
+
+def _save_state_atomic(path: Path, frame: int, feat_prop: torch.Tensor,
+                       prev_frame: torch.Tensor) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save({
+        "frame": int(frame),
+        "feat_prop": feat_prop,
+        "prev_frame": prev_frame,
+    }, tmp)
+    os.replace(tmp, path)
+
+
+def _load_chunk_state(work_dir: Path, frame: int, layout: Layout,
+                      model: RealViformer, fp16: bool):
+    path = work_dir / "state.pt"
+    if frame <= 0 or not path.is_file():
+        return None
+    try:
+        data = torch.load(path, map_location="cpu")
+    except Exception:
+        return None
+    if int(data.get("frame", -1)) != int(frame):
+        return None
+    feat = data.get("feat_prop")
+    prev = data.get("prev_frame")
+    if not isinstance(feat, torch.Tensor) or not isinstance(prev, torch.Tensor):
+        return None
+    feat_dtype = torch.float16 if fp16 else torch.float32
+    if tuple(feat.shape) != (1, model.num_feat, layout.model_h, layout.model_w):
+        return None
+    if tuple(prev.shape) != (1, 1, 3, layout.model_h, layout.model_w):
+        return None
+    if feat.dtype != feat_dtype or prev.dtype != torch.float32:
+        return None
+    return feat, prev
+
+
+class _ChunkFrameReader:
+    """Take exact per-chunk frame counts from a continuous batch stream."""
+
+    def __init__(self, batches) -> None:
+        self._batches = iter(batches)
+        self._leftover = None
+        self._exhausted = False
+
+    def take(self, max_frames: int):
+        produced = 0
+        while produced < max_frames:
+            if self._leftover is not None:
+                b = self._leftover
+                self._leftover = None
+            else:
+                if self._exhausted:
+                    break
+                try:
+                    b = next(self._batches)
+                except StopIteration:
+                    self._exhausted = True
+                    break
+            n = int(b.shape[1])
+            if n <= 0:
+                continue
+            take = min(n, max_frames - produced)
+            if take < n:
+                piece = b[:, :take]
+                self._leftover = b[:, take:]
+            else:
+                piece = b
+            produced += take
+            yield piece
 
 
 def mux_output(
@@ -1526,7 +1966,7 @@ def run(args: argparse.Namespace) -> int:
         quantum = media.fps.numerator // gcd(
             media.fps.numerator, 1000 * media.fps.denominator
         )
-        chunk_multiple = lcm(quantum, 4)
+        chunk_multiple = lcm(quantum, FLOW_CHUNK_FRAMES)
         requested_frames = max(1, int(round(args.chunk_seconds * float(media.fps))))
         chunk_frames = max(
             chunk_multiple,
@@ -1535,6 +1975,12 @@ def run(args: argparse.Namespace) -> int:
         leadin_frames = max(0, int(args.lead_in_frames))
         fp16 = not args.fp32
         compile_step = not args.no_compile
+        compile_mode = args.compile_mode
+        if compile_mode == "auto":
+            compile_mode = (
+                "max-autotune-no-cudagraphs"
+                if media.packets >= 9000 else "default"
+            )
         weights_path = DEFAULT_WEIGHTS
         identity = {
             "input": str(input_path),
@@ -1566,6 +2012,7 @@ def run(args: argparse.Namespace) -> int:
             "weights_size": weights_path.stat().st_size if weights_path.is_file() else 0,
             "fp16": fp16,
             "compile_step": compile_step,
+            "compile_mode": compile_mode if compile_step else "none",
         }
         manifest, manifest_path = prepare_work_dir(work_dir, identity, args.restart)
         prepared = True
@@ -1595,12 +2042,44 @@ def run(args: argparse.Namespace) -> int:
         else:
             t0 = time.monotonic()
             device = torch.device(args.device)
-            model = load_model(weights_path, device)
+            model = load_model(weights_path, device, fp16=fp16)
             compiled_step = None
             compile_s = 0.0
             if compile_step:
                 compile_s, compiled_step = _warmup_compile_step(
-                    model, device, layout.model_h, layout.model_w, fp16
+                    model, device, layout.model_h, layout.model_w, fp16,
+                    compile_mode=compile_mode,
+                )
+            graph_step = None
+            if (compiled_step is not None and device.type == "cuda"
+                    and not args.no_cuda_graph):
+                graph_step = _try_capture_cuda_graph(
+                    compiled_step, model, layout, device, fp16
+                )
+            compiled_spynet = None
+            if (compile_step and device.type == "cuda"
+                    and not args.no_spynet_compile):
+                spynet_mod = _SpyNetSequence(model.spynet).to(device).eval()
+                compiled_spynet = torch.compile(spynet_mod, mode="default")
+                autocast_dtype = torch.float16 if fp16 else torch.float32
+                with torch.inference_mode(), torch.autocast(
+                    "cuda", dtype=autocast_dtype, enabled=fp16
+                ):
+                    warm_seq = torch.zeros(
+                        1, FLOW_CHUNK_FRAMES + 1, 3,
+                        layout.model_h, layout.model_w, device=device,
+                    )
+                    compiled_spynet(warm_seq)
+                    compiled_spynet(warm_seq)
+                torch.cuda.synchronize(device)
+                del warm_seq
+            base_tables = None
+            if device.type == "cuda" and triton_available():
+                base_tables = make_base_tables(
+                    layout.model_h, layout.model_w,
+                    layout.pad_h * 4, layout.pad_w * 4,
+                    layout.model_out_h, layout.model_out_w,
+                    device,
                 )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -1608,17 +2087,20 @@ def run(args: argparse.Namespace) -> int:
             runtime = ModelRuntime(
                 model=model, compiled_step=compiled_step,
                 device=device, fp16=fp16,
+                graph_step=graph_step, base_tables=base_tables,
+                compiled_spynet=compiled_spynet,
             )
             ui.update(frames=1, total_frames=1,
                       extra=f"device {args.device} · raw RealViformer 4× · "
                             f"raster {layout.model_w}×{layout.model_h} · "
                             f"{'fp16' if fp16 else 'fp32'} · "
                             f"stream flow chunks {FLOW_CHUNK_FRAMES} · "
-                            f"{'torch.compile' if compile_step else 'eager'}")
+                            f"{'torch.compile ' + compile_mode if compile_step else 'eager'}")
             ui.finish_stage(
                 f"loaded in {load_s:.2f}s; weights {weights_path.name}, "
                 f"{'fp16 autocast' if fp16 else 'fp32'}, "
-                + (f"compile warmup {compile_s:.2f}s" if compile_step else "eager step")
+                + (f"compile ({compile_mode}) warmup {compile_s:.2f}s"
+                   if compile_step else "eager step")
             )
 
         # 4. Resumable chunked upscale + streaming AV1 encoding
@@ -1635,99 +2117,226 @@ def run(args: argparse.Namespace) -> int:
 
         infer_s = 0.0
         processed_this_run = 0
-        while not source_complete:
-            chunks_list = manifest["chunks"]
-            completed = int(chunks_list[-1]["end"]) if chunks_list else 0
-            if completed >= total_hint:
-                source_complete = True
-                manifest["source_complete"] = True
-                manifest["total_frames"] = completed
-                _atomic_write_json(manifest_path, manifest)
-                break
-            leadin_actual = min(leadin_frames, completed)
-            decode_start = completed - leadin_actual
-            chunk_index = len(chunks_list)
-            partial_path = work_dir / f"chunk_{chunk_index:05d}.partial.mkv"
-            final_path = work_dir / f"chunk_{chunk_index:05d}.mkv"
-            partial_path.unlink(missing_ok=True)
-            final_path.unlink(missing_ok=True)
-            decode_error: list[str] = []
-            chunks_iter = ffmpeg_frame_chunks(
-                input_path, media, geom, layout, work_dir,
-                chunk_frames=FLOW_CHUNK_FRAMES,
-                on_decode_error=decode_error.append,
-                start_frame=decode_start,
-                max_frames=leadin_actual + chunk_frames,
-            )
-            prefetched_chunks = _PrefetchChunks(chunks_iter, maxsize=2)
-            label = (
-                f"chunk {chunk_index + 1} · raster "
-                f"{layout.model_w}×{layout.model_h} · out "
-                f"{layout.output_w}×{layout.output_h}"
-            )
-            writer = AV1Writer(
-                partial_path, layout, media.fps, ui,
-                skip_frames=0,
-                progress_base=completed,
-                label=label,
-            )
-            t_chunk = time.monotonic()
-            try:
+        finalizer = None
+        prefetched_chunks = None
+        chunks_iter = None
+        finalize_futures: list = []
+        try:
+            if not source_complete:
                 if runtime is None:
                     raise RuntimeError("RealViformer model runtime is not loaded")
-                _processed, _emitted = run_chunk_inference(
-                    runtime, layout, prefetched_chunks, writer, leadin_actual
+                state_path = work_dir / "state.pt"
+                loaded = _load_chunk_state(
+                    work_dir, resumed_frames, layout, runtime.model, fp16
                 )
-                partial_video, written_chunk = writer.close()
-            except BaseException:
-                writer.abort()
-                raise
-            finally:
+                decode_error: list[str] = []
+                if loaded is not None:
+                    feat_cpu, prev_cpu = loaded
+                    initial_leadin = 0
+                    decode_start = resumed_frames
+                    chunks_iter = None
+                    if resumed_frames > 0:
+                        seek_time = _keyframe_seek_time(input_path, resumed_frames)
+                        if seek_time is not None:
+                            try:
+                                prev_active = prev_cpu[
+                                    0, 0, :, layout.pad_h:, layout.pad_w:
+                                ]
+                                prev_active_u8 = (
+                                    prev_active * 255.0
+                                ).round().clamp_(0, 255).to(torch.uint8)
+                                chunks_iter = _open_aligned_seek_stream(
+                                    input_path, media, geom, layout, work_dir,
+                                    seek_time, prev_active_u8,
+                                    on_decode_error=decode_error.append,
+                                )
+                                print(
+                                    f"Resume: input seeking to keyframe at "
+                                    f"{seek_time:.3f}s for frame {resumed_frames}",
+                                    flush=True,
+                                )
+                            except Exception as exc:
+                                print(
+                                    f"Resume: keyframe seek unavailable ({exc}); "
+                                    "falling back to prefix decode",
+                                    flush=True,
+                                )
+                                chunks_iter = None
+                    if chunks_iter is None:
+                        chunks_iter = ffmpeg_frame_chunks(
+                            input_path, media, geom, layout, work_dir,
+                            chunk_frames=FLOW_CHUNK_FRAMES,
+                            on_decode_error=decode_error.append,
+                            start_frame=decode_start,
+                            max_frames=None,
+                        )
+                    feat_prop = feat_cpu.to(runtime.device)
+                    prev_frame = prev_cpu.to(runtime.device)
+                else:
+                    feat_prop = None
+                    prev_frame = None
+                    initial_leadin = min(leadin_frames, resumed_frames)
+                    decode_start = resumed_frames - initial_leadin
+                    chunks_iter = ffmpeg_frame_chunks(
+                        input_path, media, geom, layout, work_dir,
+                        chunk_frames=FLOW_CHUNK_FRAMES,
+                        on_decode_error=decode_error.append,
+                        start_frame=decode_start,
+                        max_frames=None,
+                    )
+                prefetched_chunks = _PrefetchChunks(chunks_iter, maxsize=2)
+                reader = _ChunkFrameReader(prefetched_chunks)
+                finalizer = ThreadPoolExecutor(max_workers=1)
+                completed_frames = resumed_frames
+                chunk_index = len(manifest.get("chunks", []))
+                first_chunk = True
+
+                def finalize_chunk(writer_obj, partial_path, final_path,
+                                   this_index, start_frame, emitted,
+                                   state_snapshot, is_source_end):
+                    partial_video, written_chunk = writer_obj.close()
+                    if written_chunk == 0:
+                        partial_path.unlink(missing_ok=True)
+                        with finalize_lock:
+                            manifest["source_complete"] = True
+                            manifest["total_frames"] = completed_frames_local[0]
+                            _atomic_write_json(manifest_path, manifest)
+                        return {"frames": 0, "size": 0, "index": this_index}
+                    if written_chunk != emitted:
+                        raise RuntimeError(
+                            f"Chunk wrote {written_chunk} frames, expected {emitted}"
+                        )
+                    os.replace(partial_video, final_path)
+                    size = final_path.stat().st_size
+                    end_frame = start_frame + written_chunk
+                    if state_snapshot is not None:
+                        _save_state_atomic(
+                            state_path, end_frame,
+                            state_snapshot[0], state_snapshot[1],
+                        )
+                    entry = {
+                        "index": this_index,
+                        "start": start_frame,
+                        "end": end_frame,
+                        "frames": written_chunk,
+                        "file": final_path.name,
+                        "size": size,
+                    }
+                    with finalize_lock:
+                        manifest["chunks"].append(entry)
+                        manifest["total_frames"] = end_frame
+                        if state_snapshot is not None:
+                            manifest["state"] = {
+                                "file": "state.pt", "frame": end_frame
+                            }
+                        if is_source_end or written_chunk < chunk_frames:
+                            manifest["source_complete"] = True
+                        _atomic_write_json(manifest_path, manifest)
+                    ui.update(
+                        frames=end_frame,
+                        extra=f"saved chunk {this_index + 1} "
+                              f"({written_chunk} frames, "
+                              f"{size / 1e6:.1f} MB) · raster "
+                              f"{layout.model_w}×{layout.model_h}",
+                    )
+                    return {"frames": written_chunk, "size": size, "index": this_index}
+
+                finalize_lock = threading.Lock()
+                completed_frames_local = [completed_frames]
+
+                while not source_complete:
+                    for fut in list(finalize_futures):
+                        if fut.done():
+                            fut.result()
+                            finalize_futures.remove(fut)
+                    leadin_actual = initial_leadin if first_chunk else 0
+                    total_needed = leadin_actual + chunk_frames
+                    chunk_batches = reader.take(total_needed)
+                    partial_path = work_dir / f"chunk_{chunk_index:05d}.partial.mkv"
+                    final_path = work_dir / f"chunk_{chunk_index:05d}.mkv"
+                    partial_path.unlink(missing_ok=True)
+                    final_path.unlink(missing_ok=True)
+                    label = (
+                        f"chunk {chunk_index + 1} · raster "
+                        f"{layout.model_w}×{layout.model_h} · out "
+                        f"{layout.output_w}×{layout.output_h}"
+                    )
+                    writer = AV1Writer(
+                        partial_path, layout, media.fps, ui,
+                        skip_frames=0,
+                        progress_base=completed_frames,
+                        label=label,
+                    )
+                    t_chunk = time.monotonic()
+                    try:
+                        _processed, emitted, feat_prop_end, prev_frame_end = (
+                            run_chunk_inference(
+                                runtime, layout, chunk_batches, writer,
+                                leadin_actual,
+                                feat_prop=feat_prop, prev_frame=prev_frame,
+                            )
+                        )
+                    except BaseException:
+                        writer.abort()
+                        raise
+                    if emitted == 0:
+                        if completed_frames == 0:
+                            writer.abort()
+                            raise RuntimeError("RealViformer produced no frames")
+                        fut = finalizer.submit(
+                            finalize_chunk, writer, partial_path, final_path,
+                            chunk_index, completed_frames, emitted, None,
+                            True,
+                        )
+                        finalize_futures.append(fut)
+                        source_complete = True
+                        break
+                    state_snapshot = None
+                    if feat_prop_end is not None and prev_frame_end is not None:
+                        state_snapshot = (
+                            feat_prop_end.detach().to("cpu", copy=True),
+                            prev_frame_end.detach().to("cpu", copy=True),
+                        )
+                    feat_prop = feat_prop_end
+                    prev_frame = prev_frame_end
+                    completed_frames += emitted
+                    completed_frames_local[0] = completed_frames
+                    first_chunk = False
+                    infer_s += time.monotonic() - t_chunk
+                    processed_this_run += emitted
+                    is_source_end = emitted < chunk_frames
+                    fut = finalizer.submit(
+                        finalize_chunk, writer, partial_path, final_path,
+                        chunk_index, completed_frames - emitted, emitted,
+                        state_snapshot, is_source_end,
+                    )
+                    finalize_futures.append(fut)
+                    chunk_index += 1
+                    if is_source_end:
+                        source_complete = True
+                        break
+
+                for fut in finalize_futures:
+                    fut.result()
+                finalize_futures.clear()
+                if decode_error:
+                    raise RuntimeError(f"Input decode failed: {decode_error[-1]}")
+        finally:
+            if prefetched_chunks is not None:
                 try:
                     prefetched_chunks.close()
                 except Exception:
                     pass
+            if chunks_iter is not None:
                 try:
                     chunks_iter.close()
                 except Exception:
                     pass
-            infer_s += time.monotonic() - t_chunk
-            writer = None
-            if decode_error:
-                raise RuntimeError(f"Input decode failed: {decode_error[-1]}")
-            if written_chunk == 0:
-                partial_path.unlink(missing_ok=True)
-                if completed == 0:
-                    raise RuntimeError("RealViformer produced no frames")
-                source_complete = True
-                manifest["source_complete"] = True
-                manifest["total_frames"] = completed
-                _atomic_write_json(manifest_path, manifest)
-                break
-            os.replace(partial_video, final_path)
-            size = final_path.stat().st_size
-            entry = {
-                "index": chunk_index,
-                "start": completed,
-                "end": completed + written_chunk,
-                "frames": written_chunk,
-                "file": final_path.name,
-                "size": size,
-            }
-            chunks_list.append(entry)
-            manifest["chunks"] = chunks_list
-            manifest["total_frames"] = entry["end"]
-            if written_chunk < chunk_frames:
-                source_complete = True
-                manifest["source_complete"] = True
-            _atomic_write_json(manifest_path, manifest)
-            processed_this_run += written_chunk
-            ui.update(
-                frames=entry["end"],
-                extra=f"saved chunk {chunk_index + 1} "
-                      f"({written_chunk} frames, {size / 1e6:.1f} MB) · raster "
-                      f"{layout.model_w}×{layout.model_h}",
-            )
+            if finalizer is not None:
+                try:
+                    finalizer.shutdown(wait=True)
+                except Exception:
+                    pass
 
         chunks_list = manifest["chunks"]
         written_frames = int(
@@ -1763,11 +2372,11 @@ def run(args: argparse.Namespace) -> int:
             f"{written_frames} frames at {media.fps.numerator}/{media.fps.denominator} fps, "
             f"libsvtav1 preset 3 crf 32 tune=0:enable-variance-boost=1\n"
             f"  model: raw RealViformer 4× ({'fp16' if fp16 else 'fp32'}, "
-            f"{'torch.compile' if compile_step else 'eager'}), active raster "
+            f"{'torch.compile ' + compile_mode if compile_step else 'eager'}), active raster "
             f"{layout.input_w}×{layout.input_h}, stream flow chunks "
             f"{FLOW_CHUNK_FRAMES}\n"
             f"  chunks: {len(chunks_list)} resumable chunk(s) of up to {chunk_frames} frames "
-            f"(lead-in warm-up {leadin_frames} frames)\n"
+            f"(state carried across chunks; lead-in warm-up {leadin_frames} frames on restart)\n"
             f"  all original non-video streams/metadata preserved via mkvmerge; "
             f"total elapsed {format_duration(total_elapsed)}",
             flush=True,
@@ -1803,9 +2412,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--device", default="cuda:0", help="CUDA device (default: cuda:0)")
     parser.add_argument(
-        "--chunk-seconds", type=float, default=300.0,
+        "--chunk-seconds", type=float, default=600.0,
         help="Resumable chunk duration in seconds; completed chunks are saved "
-             "and reused after interruption (default: 300)",
+             "and reused after interruption (default: 600)",
     )
     parser.add_argument(
         "--lead-in-frames", type=int, default=128,
@@ -1828,6 +2437,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--no-compile", action="store_true",
         help="Disable torch.compile on the per-frame step (slower; debugging only)",
+    )
+    parser.add_argument(
+        "--no-cuda-graph", action="store_true",
+        help="Disable CUDA graph capture of the compiled per-frame step",
+    )
+    parser.add_argument(
+        "--no-spynet-compile", action="store_true",
+        help="Disable torch.compile for SPyNet flow estimation",
+    )
+    parser.add_argument(
+        "--compile-mode", default="auto",
+        choices=["auto", "default", "max-autotune", "max-autotune-no-cudagraphs"],
+        help="torch.compile mode for the per-frame step; auto uses "
+             "max-autotune-no-cudagraphs for long videos and default for short clips (default: auto)",
     )
     return parser.parse_args(argv)
 

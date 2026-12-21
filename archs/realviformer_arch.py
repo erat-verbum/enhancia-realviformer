@@ -4,6 +4,7 @@ from torch.nn import functional as F
 
 from .arch_util import ResidualBlockNoBN, flow_warp, make_layer, LayerNorm, ChannelAttentionBlock
 from .spynet_arch import SpyNet
+from .triton_ops import dwconv_gate, mask_logits as triton_mask_logits
 from einops import rearrange
 import numbers
 ##########################################################################
@@ -75,11 +76,19 @@ class FeedForward(nn.Module):
         self.project_in = nn.Conv2d(dim, hidden_features*2, kernel_size=1, bias=bias)
 
         self.dwconv = nn.Conv2d(hidden_features*2, hidden_features*2, kernel_size=3, stride=1, padding=1, groups=hidden_features*2, bias=bias)
+        if not bias:
+            self.register_buffer("_dwconv_zero_bias", torch.zeros(hidden_features*2), persistent=False)
 
         self.project_out = nn.Conv2d(hidden_features, dim, kernel_size=1, bias=bias)
 
     def forward(self, x):
         x = self.project_in(x)
+        bias = self.dwconv.bias
+        if bias is None:
+            bias = self._dwconv_zero_bias
+        gated = dwconv_gate(x, self.dwconv.weight, bias)
+        if gated is not None:
+            return self.project_out(gated)
         x1, x2 = self.dwconv(x).chunk(2, dim=1)
         x = F.gelu(x1) * x2
         x = self.project_out(x)
@@ -104,38 +113,53 @@ class Attention(nn.Module):
             self.avg_dsc = nn.AdaptiveAvgPool1d(1)
             self.linear1 = nn.Linear(2, 1, bias=bias)
             self.linear2 = nn.Linear(dim//num_heads, dim//num_heads, bias=bias)
+            if not bias:
+                self.register_buffer("_mask_zero_b1", torch.zeros(1), persistent=False)
+                self.register_buffer(
+                    "_mask_zero_b2", torch.zeros(dim//num_heads), persistent=False
+                )
 
     def forward(self, x):
         b,c,h,w = x.shape
 
         qkv = self.qkv_dwconv(self.qkv(x))
-        q,k,v = qkv.chunk(3, dim=1)   
-        
-        q = rearrange(q, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
-        k = rearrange(k, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
-        v = rearrange(v, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
-    
-            
-        q = torch.nn.functional.normalize(q, dim=-1)
-        k = torch.nn.functional.normalize(k, dim=-1)
+        q,k,v = qkv.chunk(3, dim=1)
+        head_dim = c // self.num_heads
+        q = q.reshape(b, self.num_heads, head_dim, h * w)
+        k = k.reshape(b, self.num_heads, head_dim, h * w)
+        v = v.reshape(b, self.num_heads, c // self.num_heads, h * w)
 
-        attn = (q @ k.transpose(-2, -1)) * self.temperature # b, h, c, c
-        
+        nq = torch.linalg.vector_norm(q, dim=-1, keepdim=True).clamp_min(1e-12)
+        nk = torch.linalg.vector_norm(k, dim=-1, keepdim=True).clamp_min(1e-12)
+        attn = torch.matmul(q, k.transpose(-2, -1)) * self.temperature
+        attn = (attn * (nq.reciprocal() * nk.reciprocal().transpose(-2, -1))).to(q.dtype)
+
+        mask = None
         if self.withmask:
-            mask_in = attn.clone()
-            b_, h_, c_, _ = mask_in.shape 
-            dsc = torch.cat([self.max_dsc(mask_in.reshape(b_, h_*c_, c_)), self.avg_dsc(mask_in.reshape((b_, h_*c_, c_)))], dim=-1).reshape(b_, h_, c_, 2) # b,h,c,2
-            mask = self.linear1(dsc) # b,h,c,1
-            mask = self.linear2(F.gelu(mask).transpose(-2,-1)).transpose(-2,-1) # b, h, c, 1
-            mask = F.sigmoid(mask)
-        
+            b1 = self.linear1.bias if self.linear1.bias is not None else self._mask_zero_b1
+            b2 = self.linear2.bias if self.linear2.bias is not None else self._mask_zero_b2
+            mask_logits = triton_mask_logits(
+                attn, self.linear1.weight, b1, self.linear2.weight, b2
+            )
+            if mask_logits is None:
+                b_, h_, c_, _ = attn.shape
+                dsc = torch.cat([
+                    self.max_dsc(attn.reshape(b_, h_ * c_, c_)),
+                    self.avg_dsc(attn.reshape(b_, h_ * c_, c_)),
+                ], dim=-1).reshape(b_, h_, c_, 2)
+                mask = self.linear1(dsc)
+                mask = self.linear2(F.gelu(mask).transpose(-2, -1)).transpose(-2, -1)
+            else:
+                mask = mask_logits.unsqueeze(-1)
+            mask = torch.sigmoid(mask)
+
         attn = attn.softmax(dim=-1)
         out = (attn @ v)
-        
-        if self.withmask:
+
+        if mask is not None:
             out = out * mask
-        
-        out = rearrange(out, 'b head c (h w) -> b (head c) h w', head=self.num_heads, h=h, w=w)
+
+        out = out.reshape(b, c, h, w)
 
         out = self.project_out(out)
         return out
@@ -250,18 +274,10 @@ class RealViformer(nn.Module):
 
 
     def get_flow(self, x):
-        
         b, n, c, h, w = x.size()
-
-        x_1 = x[:, :-1, :, :, :].reshape(-1, c, h, w)
-        x_2 = x[:, 1:, :, :, :].reshape(-1, c, h, w)
-        
-        # print(x_1.size(), x_2.size())
-
-        flows_forward = self.spynet(x_2, x_1).view(b, n - 1, 2, h, w)
-        # flows_forward = self.spynet(x_2, x_1).view(b, n - 1, 2, h, w)
-        
-        return flows_forward
+        if n < 2:
+            return x.new_zeros(b, 0, 2, h, w)
+        return self.spynet.forward_sequence(x)
      
     # @torch.compile
     def forward(self, x, current_iter=None):
@@ -340,3 +356,32 @@ class ConvResidualBlocks(nn.Module):
     def forward(self, fea):
         return self.main(fea)
 
+
+
+
+def scale_qk_convs(model, scale: float = 0.015625) -> None:
+    """Scale Q/K producing convolution channels for overflow-safe raw QK^T.
+
+    Attention normalizes Q and K over the spatial dimension before the channel
+    Gram matrix.  A common positive scale on Q and K cancels exactly through
+    that normalization, while reducing the raw fp16 dot product range enough
+    to keep it representable before the norm scaling is applied.
+    """
+    with torch.no_grad():
+        for module in model.modules():
+            if hasattr(module, "qkv_dwconv") and hasattr(module, "num_heads"):
+                conv = module.qkv_dwconv
+                dim = conv.weight.shape[0] // 3
+                conv.weight[: 2 * dim].mul_(scale)
+                if conv.bias is not None:
+                    conv.bias[: 2 * dim].mul_(scale)
+            elif hasattr(module, "kv_dwconv") and hasattr(module, "q"):
+                conv = module.kv_dwconv
+                k_ch = conv.weight.shape[0] // 2
+                conv.weight[:k_ch].mul_(scale)
+                if conv.bias is not None:
+                    conv.bias[:k_ch].mul_(scale)
+                qconv = module.q
+                qconv.weight.mul_(scale)
+                if qconv.bias is not None:
+                    qconv.bias.mul_(scale)
