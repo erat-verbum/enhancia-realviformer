@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Upscale a DVD MKV with RealViformer and encode the result as AV1.
 
-The input video is normalized to square-pixel display geometry, static black
-bars are detected and removed from model computation, and the active picture is
-streamed through the fastest validated raw RealViformer path (no pre-cleaning):
-active-area crop, streaming recurrent inference with chunked SPyNet flow batches,
-fp16 autocast, and torch.compile on the per-frame step.  The model runs at the
-native active-source raster; the output restores the original bars to black in a
-full source-derived canvas scaled by the selected mode.  Interlaced sources are
+The input video's square-pixel display geometry is detected, static black bars
+are removed from model computation, and the active picture is streamed through
+the fastest validated raw RealViformer path (no pre-cleaning): active-area crop,
+streaming recurrent inference with chunked SPyNet flow batches, fp16 autocast,
+and torch.compile on the per-frame step.  By default (`--input-pixels native`),
+non-square-SAR sources feed their native storage active pixels directly to
+RealViformer and resize the 4x model output to the square-pixel display canvas,
+avoiding any pre-model SAR resample.  Use `--input-pixels square` for the
+previous square-pixel pre-normalization path.  The output restores the
+original bars to black in a full source-derived canvas scaled by the selected
+mode.  Interlaced sources are
 deinterlaced with bwdif before scaling/cropping.  The model output is piped
 directly into libsvtav1 (preset 3, crf 32, tune=0:enable-variance-boost=1) as
 10-bit yuv420p10le.  All non-video streams, chapters, attachments, and tags
@@ -500,8 +504,8 @@ def detect_geometry(path: Path, media: MediaInfo) -> Geometry:
 class Layout:
     mode: str
     mode_scale: int
-    input_w: int          # decoded native active crop width (display pixels)
-    input_h: int          # decoded native active crop height (display pixels)
+    input_w: int          # decoded active crop width (storage pixels if native-anamorphic)
+    input_h: int          # decoded active crop height (storage pixels if native-anamorphic)
     pad_w: int            # reflect padding added to make model input divide by 4
     pad_h: int
     model_w: int          # padded RealViformer input width (divisible by 4)
@@ -515,20 +519,65 @@ class Layout:
     pad_x: int            # final canvas active left offset (crop_x * mode_scale)
     pad_y: int            # final canvas active top offset (crop_y * mode_scale)
     vf_chain: str
+    input_pixels: str = "square"
+    decode_native: bool = False
+    decode_crop_x: int = 0
+    decode_crop_y: int = 0
+    decode_crop_w: int = 0
+    decode_crop_h: int = 0
 
 
-def build_layout(mode: str, geom: Geometry) -> Layout:
-    """Choose native RealViformer geometry and source-derived full-canvas scaling."""
+def _map_display_span_to_storage(start: int, size: int,
+                                 storage_dim: int, display_dim: int) -> tuple[int, int]:
+    if storage_dim == display_dim:
+        return start, size
+    x0 = int(round(start * storage_dim / display_dim))
+    x1 = int(round((start + size) * storage_dim / display_dim))
+    x0 = max(0, min(storage_dim - 1, x0))
+    x1 = max(x0 + 1, min(storage_dim, x1))
+    return x0, x1 - x0
+
+
+def build_layout(mode: str, geom: Geometry,
+                 media: MediaInfo | None = None,
+                 input_pixels: str = "square") -> Layout:
+    """Choose RealViformer raster geometry and source-derived full-canvas scaling.
+
+    ``input_pixels="native"`` feeds native storage active pixels for any
+    non-square-SAR input and resizes the 4x result to the square-pixel display
+    active target before canvas padding.  ``"square"`` pre-normalizes to
+    square-pixel display pixels before the model.
+    """
     if mode not in MODE_SCALE:
         raise ValueError(f"Unknown mode: {mode}")
+    if input_pixels not in ("native", "square"):
+        raise ValueError(f"Unknown input pixels mode: {input_pixels}")
     mode_scale = MODE_SCALE[mode]
-    input_w, input_h = geom.crop_w, geom.crop_h
+    if geom.crop_w <= 0 or geom.crop_h <= 0:
+        raise RuntimeError("Active crop geometry must be positive")
+
+    use_native = bool(
+        input_pixels == "native" and media is not None
+        and (media.width != media.disp_width or media.height != media.disp_height)
+    )
+    if use_native:
+        decode_x, decode_w = _map_display_span_to_storage(
+            geom.crop_x, geom.crop_w, media.width, media.disp_width
+        )
+        decode_y, decode_h = _map_display_span_to_storage(
+            geom.crop_y, geom.crop_h, media.height, media.disp_height
+        )
+        input_w, input_h = decode_w, decode_h
+    else:
+        decode_x, decode_y = geom.crop_x, geom.crop_y
+        decode_w, decode_h = geom.crop_w, geom.crop_h
+        input_w, input_h = geom.crop_w, geom.crop_h
     if input_w <= 0 or input_h <= 0:
         raise RuntimeError("Active crop geometry must be positive")
 
     # RealViformer has two 2x downsample stages, so the network raster must
-    # divide by 4.  Pad the native active crop reflectively (like fast_4x.py)
-    # instead of resampling it; the padded border is removed from the output.
+    # divide by 4.  Pad the active crop reflectively (like fast_4x.py) instead
+    # of resampling it; the padded border is removed from the output.
     pad_w = 0 if input_w % 4 == 0 else 4 - (input_w % 4)
     pad_h = 0 if input_h % 4 == 0 else 4 - (input_h % 4)
     model_w = input_w + pad_w
@@ -538,8 +587,9 @@ def build_layout(mode: str, geom: Geometry) -> Layout:
     # and 4x-3x Lanczos-downscale the model output to their final canvas.
     model_out_w = input_w * 4
     model_out_h = input_h * 4
-    active_w = input_w * mode_scale
-    active_h = input_h * mode_scale
+    # The final canvas geometry is always the square-pixel display geometry.
+    active_w = geom.crop_w * mode_scale
+    active_h = geom.crop_h * mode_scale
     output_w = geom.display_w * mode_scale
     output_h = geom.display_h * mode_scale
     pad_x = geom.crop_x * mode_scale
@@ -574,6 +624,12 @@ def build_layout(mode: str, geom: Geometry) -> Layout:
         active_w=active_w, active_h=active_h,
         pad_x=pad_x, pad_y=pad_y,
         vf_chain=chain,
+        input_pixels="native" if use_native else "square",
+        decode_native=use_native,
+        decode_crop_x=decode_x,
+        decode_crop_y=decode_y,
+        decode_crop_w=decode_w,
+        decode_crop_h=decode_h,
     )
 
 
@@ -614,11 +670,20 @@ def ffmpeg_frame_chunks(
         )
         filters.append(f"trim=start_frame={start_frame}{trim_end}")
         filters.append("setpts=PTS-STARTPTS")
-    filters.append(f"scale={media.disp_width}:{media.disp_height}:flags=bicubic")
-    # Convert to RGB before cropping so exact (possibly odd) active-box edges
-    # are preserved without yuv420 chroma-alignment constraints.
-    filters.append("format=rgb24")
-    filters.append(f"crop={geom.crop_w}:{geom.crop_h}:{geom.crop_x}:{geom.crop_y}")
+    if layout.decode_native:
+        # Feed native anamorphic storage pixels to the model; the writer later
+        # resizes the 4x model output to the square-pixel display target.
+        filters.append("format=rgb24")
+        filters.append(
+            f"crop={layout.decode_crop_w}:{layout.decode_crop_h}:"
+            f"{layout.decode_crop_x}:{layout.decode_crop_y}"
+        )
+    else:
+        filters.append(f"scale={media.disp_width}:{media.disp_height}:flags=bicubic")
+        # Convert to RGB before cropping so exact (possibly odd) active-box edges
+        # are preserved without yuv420 chroma-alignment constraints.
+        filters.append("format=rgb24")
+        filters.append(f"crop={geom.crop_w}:{geom.crop_h}:{geom.crop_x}:{geom.crop_y}")
     vf = ",".join(filters)
     err_log = temp_dir / (
         f"ffmpeg_decode_{start_frame}.log"
@@ -1937,11 +2002,15 @@ def run(args: argparse.Namespace) -> int:
         # 2. Geometry
         ui.stage(1, "Detect active picture geometry")
         geom = detect_geometry(input_path, media)
-        layout = build_layout(args.mode, geom)
+        layout = build_layout(args.mode, geom, media, args.input_pixels)
+        raster_text = (
+            "input pixels native (output resize)" if layout.decode_native
+            else "input pixels square (pre-normalize)"
+        )
         ui.update(frames=1, total_frames=1,
                   extra=f"active source {geom.crop_w}×{geom.crop_h} at "
-                        f"({geom.crop_x},{geom.crop_y}) · model in "
-                        f"{layout.input_w}×{layout.input_h}"
+                        f"({geom.crop_x},{geom.crop_y}) · {raster_text} · "
+                        f"model in {layout.input_w}×{layout.input_h}"
                         + (f" (pad +{layout.pad_w}/+{layout.pad_h} → "
                            f"{layout.model_w}×{layout.model_h})"
                            if layout.pad_w or layout.pad_h else "")
@@ -1949,7 +2018,7 @@ def run(args: argparse.Namespace) -> int:
                           f"· output {layout.output_w}×{layout.output_h}")
         ui.finish_stage(
             f"active {geom.crop_w}×{geom.crop_h} @({geom.crop_x},{geom.crop_y}) "
-            f"[{geom.note}]; model {layout.input_w}×{layout.input_h}"
+            f"[{geom.note}]; {raster_text}; model {layout.input_w}×{layout.input_h}"
             + (f" (+pad {layout.pad_w}×{layout.pad_h} → "
                f"{layout.model_w}×{layout.model_h})"
                if layout.pad_w or layout.pad_h else "")
@@ -1990,6 +2059,12 @@ def run(args: argparse.Namespace) -> int:
             "fps": f"{media.fps.numerator}/{media.fps.denominator}",
             "field_order": media.field_order,
             "deinterlace": deinterlace,
+            "input_pixels": args.input_pixels,
+            "decode_native": layout.decode_native,
+            "decode_crop": [
+                layout.decode_crop_x, layout.decode_crop_y,
+                layout.decode_crop_w, layout.decode_crop_h,
+            ],
             "input_w": layout.input_w,
             "input_h": layout.input_h,
             "pad_w": layout.pad_w,
@@ -2372,8 +2447,9 @@ def run(args: argparse.Namespace) -> int:
             f"{written_frames} frames at {media.fps.numerator}/{media.fps.denominator} fps, "
             f"libsvtav1 preset 3 crf 32 tune=0:enable-variance-boost=1\n"
             f"  model: raw RealViformer 4× ({'fp16' if fp16 else 'fp32'}, "
-            f"{'torch.compile ' + compile_mode if compile_step else 'eager'}), active raster "
-            f"{layout.input_w}×{layout.input_h}, stream flow chunks "
+            f"{'torch.compile ' + compile_mode if compile_step else 'eager'}), "
+            f"input pixels {'native' if layout.decode_native else 'square'}, "
+            f"active raster {layout.input_w}×{layout.input_h}, stream flow chunks "
             f"{FLOW_CHUNK_FRAMES}\n"
             f"  chunks: {len(chunks_list)} resumable chunk(s) of up to {chunk_frames} frames "
             f"(state carried across chunks; lead-in warm-up {leadin_frames} frames on restart)\n"
@@ -2409,6 +2485,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "-o", "--output", default=None,
         help="Output MKV path or destination directory (default: next to input with mode suffix)",
+    )
+    parser.add_argument(
+        "--input-pixels",
+        choices=["native", "square"],
+        default="native",
+        help="Pixels fed to RealViformer: 'native' uses native storage active "
+             "pixels for non-square SAR inputs and resizes the 4x output to "
+             "the square-pixel display canvas; 'square' pre-normalizes to "
+             "square-pixel display pixels before the model (default: native)",
     )
     parser.add_argument("--device", default="cuda:0", help="CUDA device (default: cuda:0)")
     parser.add_argument(
