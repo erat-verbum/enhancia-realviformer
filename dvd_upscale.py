@@ -17,12 +17,19 @@ directly into libsvtav1 (preset 3, crf 32, tune=0:enable-variance-boost=1) as
 10-bit yuv420p10le.  All non-video streams, chapters, attachments, and tags
 from the original MKV are copied into the final output with mkvmerge.
 
+Film grain synthesis (AV1 FGS) is enabled by default using the fixed authored
+grav1synth preset "Classic35" (Fujifilm Eterna 250D).  Select another preset
+via --grain-preset NAME, or disable grain with --grain-preset None.
+
 Usage:
     .venv/bin/python dvd_upscale.py INPUT.mkv --mode 4x
+    .venv/bin/python dvd_upscale.py INPUT.mkv --mode 4x --grain-preset Classic35-1
+    .venv/bin/python dvd_upscale.py INPUT.mkv --mode 4x --grain-preset None
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -84,6 +91,26 @@ MODE_SCALE = {
 }
 FLOW_CHUNK_FRAMES = 16
 DEFAULT_WEIGHTS = ROOT / "weights" / "weights.pth"
+GRAIN_PRESET_DIR = ROOT / "grain_presets" / "grav1synth"
+DEFAULT_GRAIN_PRESET = "Classic35"
+# Canonical grav1synth preset names -> unmodified grain table files (MIT).
+GRAIN_PRESETS = {
+    "Classic35": "Classic35_FJ_8543_VD.txt",
+    "Classic35-1": "Classic35_FJ_8553_ET.txt",
+    "Classic35-2": "Classic35_KD_5207_Vis3.txt",
+    "Classic35-3": "Classic35_KD_5213_Vis3.txt",
+    "Modern35": "Modern35_FJ_8543_VD.txt",
+    "Modern35-1": "Modern35_FJ_8553_ET.txt",
+    "Modern35-2": "Modern35_KD_5207_Vis3.txt",
+    "Modern35-3": "Modern35_KD_5213_Vis3.txt",
+    "16mm": "16mm_FJ_8543_VD.txt",
+    "16mm-1": "16mm_FJ_8553_ET.txt",
+    "16mm-2": "16mm_KD_5207_Vis3.txt",
+    "16mm-3": "16mm_KD_5213_Vis3.txt",
+    "Super8": "Super8.txt",
+    "MaxMid": "M_MaxMid.txt",
+}
+GRAIN_PRESET_LOOKUP = {name.lower(): name for name in GRAIN_PRESETS}
 STAGES = [
     "Analyze",
     "Geometry",
@@ -102,6 +129,113 @@ STANDARD_FPS = [
     Fraction(60000, 1001),
     Fraction(60, 1),
 ]
+
+
+# ---------------------------------------------------------------------------
+# Film grain presets (grav1synth format)
+# ---------------------------------------------------------------------------
+
+def parse_grain_preset_arg(value: str) -> str | None:
+    """Parse --grain-preset NAME (case-insensitive) or None/off to disable."""
+    raw = str(value).strip()
+    if raw.lower() in ("none", "off", ""):
+        return None
+    canonical = GRAIN_PRESET_LOOKUP.get(raw.lower())
+    if canonical is None:
+        choices = ", ".join(GRAIN_PRESETS)
+        raise argparse.ArgumentTypeError(
+            f"unknown grain preset {value!r}; choose one of: {choices}, None"
+        )
+    return canonical
+
+
+def grain_preset_path(name: str) -> Path:
+    filename = GRAIN_PRESETS.get(name)
+    if filename is None:
+        raise RuntimeError(f"Unknown grain preset: {name}")
+    return GRAIN_PRESET_DIR / filename
+
+
+def parse_film_grain_table(path: Path) -> list[dict]:
+    """Parse a filmgrn1 table into time segments with their text model lines."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise RuntimeError(f"Could not read film grain preset {path}: {exc}") from exc
+    if not lines or lines[0].strip() != "filmgrn1":
+        raise RuntimeError(f"Invalid film grain table header: {path}")
+    segments: list[dict] = []
+    model: dict[str, str] = {}
+    current: dict | None = None
+    tags = ("p", "sY", "sCb", "sCr", "cY", "cCb", "cCr")
+    for raw in lines[1:]:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("E "):
+            toks = line.split()
+            if len(toks) < 6:
+                raise RuntimeError(f"Malformed table entry in {path}: {line!r}")
+            start, end = int(toks[1]), int(toks[2])
+            apply_flag, seed, update = int(toks[3]), int(toks[4]), int(toks[5])
+            if update:
+                model = {}
+            current = {
+                "start": start, "end": end, "apply": apply_flag,
+                "seed": seed, "update": update, "lines": dict(model),
+            }
+            segments.append(current)
+        elif current is not None:
+            tag = line.split(None, 1)[0]
+            if tag in tags:
+                current["lines"][tag] = line
+                if current["update"]:
+                    model[tag] = line
+    if not segments:
+        raise RuntimeError(f"Empty film grain table: {path}")
+    return segments
+
+
+def write_chunk_grain_table(
+    preset_name: str, chunk_start_frame: int, output_path: Path,
+) -> int:
+    """Write a single-segment steady-state grain table for one chunk.
+
+    grav1synth presets are multi-segment tables sampled over ~10 seconds; when
+    applied to a feature film, the final infinite segment is what covers
+    essentially the entire runtime.  Resumable chunk encoding starts a fresh
+    encoder per chunk, so we use that final steady-state segment for every
+    chunk (no time-segment restarts or zero-seed transitions at chunk starts).
+    The initial seed advances by the same 3381-frame step SVT-AV1 uses, so the
+    grain sequence continues smoothly across chunk boundaries.
+    """
+    source = grain_preset_path(preset_name)
+    segments = parse_film_grain_table(source)
+    last = segments[-1]
+    if int(last["end"]) < 10**15:
+        raise RuntimeError(f"Grain preset {preset_name} has no infinite final segment")
+    base_seed = int(segments[0]["seed"]) & 0xffff
+    if base_seed == 0:
+        base_seed = 10956
+    seed = base_seed
+    for _ in range(max(int(chunk_start_frame), 0)):
+        seed = (seed + 3381) & 0xffff
+        if seed == 0:
+            seed = (seed + 7391) & 0xffff
+    if seed == 0:
+        seed = 1
+    tags = ("p", "sY", "sCb", "sCr", "cY", "cCb", "cCr")
+    for tag in tags:
+        if tag not in last["lines"]:
+            raise RuntimeError(f"Grain preset {preset_name} is missing {tag} line")
+    text = "\n".join([
+        "filmgrn1",
+        f"E 0 9223372036854775807 1 {seed} 1",
+        *("  " + last["lines"][tag] for tag in tags),
+    ]) + "\n"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(text, encoding="utf-8")
+    return seed
 
 
 # ---------------------------------------------------------------------------
@@ -957,7 +1091,13 @@ class _PrefetchChunks:
 # ---------------------------------------------------------------------------
 
 class AV1Writer:
-    """Pipe one resumable chunk's model frames into libsvtav1 asynchronously."""
+    """Pipe one resumable chunk's model frames into AV1 asynchronously.
+
+    With no grain table this preserves the direct ffmpeg/libsvtav1 command.
+    With a fixed FGS grain table, ffmpeg preprocesses RGB48 to 10-bit YUV Y4M,
+    SvtAv1EncApp encodes with --fgs-table, and ffmpeg remuxes the IVF stream
+    into the chunk Matroska.
+    """
 
     accepts_cuda_chunks = True
 
@@ -971,14 +1111,17 @@ class AV1Writer:
         skip_frames: int = 0,
         progress_base: int = 0,
         label: str = "",
+        grain_table: Path | None = None,
     ) -> None:
         self.output_path = Path(output_path)
         self.layout = layout
         self.fps = fps
         self.fps_text = f"{fps.numerator}/{fps.denominator}"
         self.ui = ui
+        self.grain_table = Path(grain_table) if grain_table is not None else None
         self.proc: subprocess.Popen | None = None
-        self.proc_stderr = None
+        self.procs: list[subprocess.Popen] = []
+        self.stderr_logs: list[tuple[str, object]] = []
         self.seen_frames = 0
         self.total_frames = 0
         self.skip_frames = max(int(skip_frames), 0)
@@ -995,34 +1138,98 @@ class AV1Writer:
         self.thread = threading.Thread(target=self._writer_loop, daemon=True)
         self.thread.start()
 
+    def _new_stderr(self, label: str):
+        handle = tempfile.TemporaryFile()
+        self.stderr_logs.append((label, handle))
+        return handle
+
     def _start(self) -> None:
-        cmd = [
+        if self.grain_table is None:
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-f", "rawvideo", "-pix_fmt", "rgb48le",
+                "-s", f"{self.layout.model_out_w}x{self.layout.model_out_h}",
+                "-r", self.fps_text, "-i", "-", "-an",
+                "-vf", self.layout.vf_chain,
+                "-c:v", "libsvtav1", "-preset", "3", "-crf", "32",
+                "-svtav1-params", "tune=0:enable-variance-boost=1",
+                "-pix_fmt", "yuv420p10le",
+                str(self.output_path),
+            ]
+            # SVT-AV1 logs informational banners to stdout even with low ffmpeg
+            # verbosity; keep stdout quiet and retain stderr only for failures.
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=self._new_stderr("ffmpeg/libsvtav1"),
+            )
+            self.proc = proc
+            self.procs = [proc]
+            return
+
+        prep_cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
             "-f", "rawvideo", "-pix_fmt", "rgb48le",
             "-s", f"{self.layout.model_out_w}x{self.layout.model_out_h}",
             "-r", self.fps_text, "-i", "-", "-an",
             "-vf", self.layout.vf_chain,
-            "-c:v", "libsvtav1", "-preset", "3", "-crf", "32",
-            "-svtav1-params", "tune=0:enable-variance-boost=1",
             "-pix_fmt", "yuv420p10le",
+            "-f", "yuv4mpegpipe", "-strict", "-1", "-",
+        ]
+        svt_cmd = [
+            "SvtAv1EncApp", "-i", "stdin",
+            "--input-depth", "10", "--color-format", "1",
+            "--preset", "3", "--crf", "32", "--tune", "0",
+            "--enable-variance-boost", "1",
+            "--fps-num", str(self.fps.numerator),
+            "--fps-denom", str(self.fps.denominator),
+            "--color-primaries", "1", "--transfer-characteristics", "1",
+            "--matrix-coefficients", "1", "--color-range", "0",
+            "--film-grain", "1", "--fgs-table", str(self.grain_table),
+            "--progress", "0", "-b", "-",
+        ]
+        mux_cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "ivf", "-i", "-", "-c", "copy", "-f", "matroska",
             str(self.output_path),
         ]
-        # SVT-AV1 logs informational banners to stdout even with low ffmpeg
-        # verbosity; keep stdout quiet and retain stderr only for failures.
-        self.proc_stderr = tempfile.TemporaryFile()
-        self.proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-            stderr=self.proc_stderr,
+        prep = subprocess.Popen(
+            prep_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=self._new_stderr("ffmpeg/prep"),
         )
+        enc = subprocess.Popen(
+            svt_cmd, stdin=prep.stdout, stdout=subprocess.PIPE,
+            stderr=self._new_stderr("SvtAv1EncApp"),
+        )
+        if prep.stdout is not None:
+            prep.stdout.close()
+        mux = subprocess.Popen(
+            mux_cmd, stdin=enc.stdout, stdout=subprocess.DEVNULL,
+            stderr=self._new_stderr("ffmpeg/mux"),
+        )
+        if enc.stdout is not None:
+            enc.stdout.close()
+        self.proc = prep
+        self.procs = [prep, enc, mux]
 
     def _stderr_text(self) -> str:
-        if self.proc_stderr is None:
-            return ""
-        try:
-            self.proc_stderr.seek(0)
-            return self.proc_stderr.read().decode(errors="replace")[-4000:]
-        except Exception:
-            return ""
+        parts: list[str] = []
+        for label, handle in self.stderr_logs:
+            try:
+                handle.seek(0)
+                text = handle.read().decode(errors="replace")[-3000:]
+                if text.strip():
+                    parts.append(f"[{label}]\n{text}")
+            except Exception:
+                pass
+        return "\n".join(parts)[-4000:]
+
+    def _close_logs(self) -> None:
+        for _, handle in self.stderr_logs:
+            try:
+                handle.close()
+            except Exception:
+                pass
+        self.stderr_logs = []
 
     def _set_error(self, exc: BaseException) -> None:
         if self.error is None:
@@ -1205,22 +1412,25 @@ class AV1Writer:
                 pass
             raise
 
-    def _cleanup_proc(self, *, terminate: bool = False) -> int | None:
-        proc = self.proc
+    def _finish_procs(self, *, terminate: bool) -> list[int | None]:
+        procs = list(self.procs)
+        self.procs = []
         self.proc = None
-        rc = None
-        if proc is not None:
-            if terminate and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            if terminate and proc.poll() is None:
+        if not procs:
+            return []
+        try:
+            if procs[0].stdin is not None and not procs[0].stdin.closed:
+                procs[0].stdin.close()
+        except Exception:
+            pass
+        if terminate:
+            for proc in procs:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+            for proc in procs:
                 try:
                     proc.wait(timeout=5)
                 except Exception:
@@ -1228,21 +1438,23 @@ class AV1Writer:
                         proc.kill()
                     except Exception:
                         pass
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+            return [proc.poll() for proc in procs]
+        rcs: list[int | None] = []
+        for proc in procs:
             try:
-                rc = proc.wait(timeout=5 if terminate else None)
+                rcs.append(proc.wait())
             except Exception:
                 try:
                     proc.kill()
-                    rc = proc.wait()
+                    proc.wait()
                 except Exception:
-                    rc = proc.poll()
-        if self.proc_stderr is not None:
-            try:
-                self.proc_stderr.close()
-            except Exception:
-                pass
-            self.proc_stderr = None
-        return rc
+                    pass
+                rcs.append(proc.poll())
+        return rcs
 
     def abort(self) -> None:
         """Terminate an in-progress encoder and remove its partial file."""
@@ -1259,14 +1471,15 @@ class AV1Writer:
             self.queue.put_nowait(None)
         except queue.Full:
             pass
-        proc = self.proc
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        for proc in list(self.procs):
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
         self.thread.join(timeout=10.0)
-        self._cleanup_proc(terminate=True)
+        self._finish_procs(terminate=True)
+        self._close_logs()
         try:
             self.output_path.unlink(missing_ok=True)
         except Exception:
@@ -1298,27 +1511,19 @@ class AV1Writer:
             error = self.error
             self.abort()
             raise error
-        proc = self.proc
-        rc = None
-        stderr = ""
-        if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            rc = proc.wait()
-            stderr = self._stderr_text()
-            self.proc = None
-        if self.proc_stderr is not None:
-            try:
-                self.proc_stderr.close()
-            except Exception:
-                pass
-            self.proc_stderr = None
-        if rc is not None and rc != 0:
-            raise RuntimeError(f"AV1 encoder failed (exit {rc}): {stderr}")
-        if rc is not None and (
+        rcs = self._finish_procs(terminate=False)
+        stderr = self._stderr_text()
+        labels = [label for label, _ in self.stderr_logs]
+        self._close_logs()
+        failures = [
+            f"{labels[i] if i < len(labels) else i}={rc}"
+            for i, rc in enumerate(rcs) if rc not in (0, None)
+        ]
+        if failures:
+            raise RuntimeError(
+                f"AV1 encoder failed (exit {', '.join(failures)}): {stderr}"
+            )
+        if rcs and (
             not self.output_path.exists() or self.output_path.stat().st_size == 0
         ):
             raise RuntimeError("AV1 encoder produced no output file")
@@ -1744,6 +1949,8 @@ def prepare_work_dir(
         # Drop partial/uncommitted files; committed chunks stay in manifest.
         for path in work_dir.glob("chunk_*.partial.mkv"):
             path.unlink(missing_ok=True)
+        for path in work_dir.glob(".grain_chunk_*.tbl"):
+            path.unlink(missing_ok=True)
         for path in work_dir.glob("chunk_*.mkv"):
             if path.name not in valid_names:
                 path.unlink(missing_ok=True)
@@ -1754,6 +1961,8 @@ def prepare_work_dir(
 
     # Fresh work directory.
     for path in work_dir.glob("chunk_*"):
+        path.unlink(missing_ok=True)
+    for path in work_dir.glob(".grain_chunk_*"):
         path.unlink(missing_ok=True)
     (work_dir / "state.pt").unlink(missing_ok=True)
     (work_dir / "state.pt.tmp").unlink(missing_ok=True)
@@ -1885,6 +2094,7 @@ def verify_output(
     layout: Layout,
     expected_frames: int,
     ui: TimelineUI,
+    grain_preset: str | None = None,
 ) -> None:
     ui.stage(5, "Verify output")
     data = _probe_json(output, count_packets=True)
@@ -1929,6 +2139,33 @@ def verify_output(
     src_sig = non_video_sig(media.streams)
     if out_sig != src_sig:
         problems.append(f"non-video streams {out_sig} != source {src_sig}")
+    if grain_preset is not None:
+        try:
+            trace = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "info", "-i", str(output),
+                 "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers",
+                 "-frames:v", "1", "-f", "null", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                timeout=60,
+            )
+            headers = trace.stderr
+        except Exception as exc:
+            headers = ""
+            problems.append(f"could not inspect film grain headers: {exc}")
+        if headers:
+            present = any(
+                "film_grain_params_present" in line and line.rstrip().endswith("= 1")
+                for line in headers.splitlines()
+            )
+            applies = any(
+                "apply_grain" in line and line.rstrip().endswith("= 1")
+                for line in headers.splitlines()
+            )
+            if not (present and applies):
+                problems.append(
+                    f"expected AV1 FGS preset {grain_preset}, but film grain "
+                    "parameters are missing/not applied in the output"
+                )
     if problems:
         raise RuntimeError("Output verification failed: " + "; ".join(problems))
 
@@ -1965,6 +2202,27 @@ def run(args: argparse.Namespace) -> int:
     if output.exists() and not args.overwrite:
         raise SystemExit(f"Output already exists: {output} (use --overwrite to replace)")
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    grain_name = getattr(args, "grain_preset", DEFAULT_GRAIN_PRESET)
+    if isinstance(grain_name, str):
+        try:
+            grain_name = parse_grain_preset_arg(grain_name)
+        except argparse.ArgumentTypeError as exc:
+            raise SystemExit(str(exc)) from exc
+    grain_hash = ""
+    if grain_name is not None:
+        grain_source = grain_preset_path(grain_name)
+        if not grain_source.is_file():
+            raise SystemExit(
+                f"Grain preset file missing: {grain_source} "
+                "(expected grav1synth files in grain_presets/grav1synth)"
+            )
+        grain_hash = hashlib.sha256(grain_source.read_bytes()).hexdigest()
+        if shutil.which("SvtAv1EncApp") is None:
+            raise SystemExit(
+                "--grain-preset requires SvtAv1EncApp on PATH (needed to pass "
+                "SVT-AV1 --fgs-table); install SVT-AV1 or pass --grain-preset None"
+            )
     work_dir = output_dir / f".{output.stem}.realviformer_work"
 
     ui = TimelineUI()
@@ -2088,6 +2346,9 @@ def run(args: argparse.Namespace) -> int:
             "fp16": fp16,
             "compile_step": compile_step,
             "compile_mode": compile_mode if compile_step else "none",
+            "grain_preset": grain_name if grain_name is not None else "None",
+            "grain_table_sha256": grain_hash,
+            "grain_table_mode": "grav1synth-final-segment-v1",
         }
         manifest, manifest_path = prepare_work_dir(work_dir, identity, args.restart)
         prepared = True
@@ -2268,8 +2529,13 @@ def run(args: argparse.Namespace) -> int:
 
                 def finalize_chunk(writer_obj, partial_path, final_path,
                                    this_index, start_frame, emitted,
-                                   state_snapshot, is_source_end):
-                    partial_video, written_chunk = writer_obj.close()
+                                   state_snapshot, is_source_end,
+                                   grain_table_path=None):
+                    try:
+                        partial_video, written_chunk = writer_obj.close()
+                    finally:
+                        if grain_table_path is not None:
+                            grain_table_path.unlink(missing_ok=True)
                     if written_chunk == 0:
                         partial_path.unlink(missing_ok=True)
                         with finalize_lock:
@@ -2336,11 +2602,18 @@ def run(args: argparse.Namespace) -> int:
                         f"{layout.model_w}×{layout.model_h} · out "
                         f"{layout.output_w}×{layout.output_h}"
                     )
+                    chunk_grain_table = None
+                    if grain_name is not None:
+                        chunk_grain_table = work_dir / f".grain_chunk_{chunk_index:05d}.tbl"
+                        write_chunk_grain_table(
+                            grain_name, completed_frames, chunk_grain_table
+                        )
                     writer = AV1Writer(
                         partial_path, layout, media.fps, ui,
                         skip_frames=0,
                         progress_base=completed_frames,
                         label=label,
+                        grain_table=chunk_grain_table,
                     )
                     t_chunk = time.monotonic()
                     try:
@@ -2353,15 +2626,19 @@ def run(args: argparse.Namespace) -> int:
                         )
                     except BaseException:
                         writer.abort()
+                        if chunk_grain_table is not None:
+                            chunk_grain_table.unlink(missing_ok=True)
                         raise
                     if emitted == 0:
                         if completed_frames == 0:
                             writer.abort()
+                            if chunk_grain_table is not None:
+                                chunk_grain_table.unlink(missing_ok=True)
                             raise RuntimeError("RealViformer produced no frames")
                         fut = finalizer.submit(
                             finalize_chunk, writer, partial_path, final_path,
                             chunk_index, completed_frames, emitted, None,
-                            True,
+                            True, chunk_grain_table,
                         )
                         finalize_futures.append(fut)
                         source_complete = True
@@ -2383,7 +2660,7 @@ def run(args: argparse.Namespace) -> int:
                     fut = finalizer.submit(
                         finalize_chunk, writer, partial_path, final_path,
                         chunk_index, completed_frames - emitted, emitted,
-                        state_snapshot, is_source_end,
+                        state_snapshot, is_source_end, chunk_grain_table,
                     )
                     finalize_futures.append(fut)
                     chunk_index += 1
@@ -2436,7 +2713,8 @@ def run(args: argparse.Namespace) -> int:
         mux_output(chunk_paths, input_path, media, work_dir, output, ui)
 
         # 6. Verify container/video properties.
-        verify_output(output, media, layout, written_frames, ui)
+        verify_output(output, media, layout, written_frames, ui,
+                      grain_preset=grain_name)
 
         ok = True
         total_elapsed = time.monotonic() - started
@@ -2446,6 +2724,10 @@ def run(args: argparse.Namespace) -> int:
             f"{layout.output_w}×{layout.output_h}, "
             f"{written_frames} frames at {media.fps.numerator}/{media.fps.denominator} fps, "
             f"libsvtav1 preset 3 crf 32 tune=0:enable-variance-boost=1\n"
+            f"  film grain: " + (
+                f"AV1 FGS preset {grain_name} (grav1synth, final steady-state segment)"
+                if grain_name is not None else "disabled (None)"
+            ) + "\n"
             f"  model: raw RealViformer 4× ({'fp16' if fp16 else 'fp32'}, "
             f"{'torch.compile ' + compile_mode if compile_step else 'eager'}), "
             f"input pixels {'native' if layout.decode_native else 'square'}, "
@@ -2505,6 +2787,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--lead-in-frames", type=int, default=128,
         help="Warm-up source frames before each resumed chunk boundary to refill "
              "model recurrent context (default: 128)",
+    )
+    parser.add_argument(
+        "--grain-preset", default=DEFAULT_GRAIN_PRESET, type=parse_grain_preset_arg,
+        metavar="NAME|None",
+        help="Fixed grav1synth AV1 FGS preset to embed in the final output "
+             f"(default: {DEFAULT_GRAIN_PRESET}, Fujifilm Eterna 250D). "
+             "Pass None to disable film grain synthesis. Choices: "
+             + ", ".join(GRAIN_PRESETS) + ", None",
     )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing final output")
     parser.add_argument(
