@@ -1,0 +1,236 @@
+# enhancia-realviformer — Requirements
+
+`enhancia-realviformer` is a Dockerized, single-GPU worker that upscales one video MKV with
+RealViformer and writes a new AV1 10-bit MKV. It detects the active picture, deinterlaces when
+needed, preserves all non-video streams and metadata, and enables AV1 film grain by default.
+Callers control it over HTTP; a thin CLI exposes the same engine for local, non-containerized use.
+It is an internal worker and **never modifies the source MKV**.
+
+## Worker behavior
+
+- **One job at a time.** Jobs run strictly FIFO; new work waits as `queued`.
+- **Job states:** `queued`, `running`, `paused`, `completed`, `failed`, `cancelled`.
+- **Pause holds the slot.** Pause takes effect at the next completed work chunk (about 10 minutes).
+  Completed chunks are saved; on resume, at most the in-flight chunk is repeated.
+- **Restart resumes work.** Job records, queue order and checkpoints live in `/state`. After a
+  restart, queued jobs stay queued, paused jobs stay paused, and an interrupted `running` job resumes
+  from its last completed chunk automatically. Finished records are kept until deleted.
+- **Cancel cleans up.** Cancelling a `queued` job marks it `cancelled` immediately. Cancelling a
+  `running` or `paused` job stops promptly, removes temporary files, checkpoints and partial
+  outputs, then marks it `cancelled`.
+- **Release memory when not running.** Inference and encoding processes run only while a job is
+  actively upscaling. On pause, completion, failure, cancellation or an empty queue they shut down
+  and per-job buffers are released, freeing GPU memory and RAM. Resume reloads the model lazily;
+  reload and compile time count as part of the resumed run.
+- **Safe output.** Final files are written atomically and verified before publishing. A job never
+  overwrites an existing file.
+
+## State and persistence
+
+SQLite is a good fit here: one embedded file, transactional updates, no extra service, and the
+Python standard library already includes it.
+
+- **Job database:** `/state/worker.db` is a SQLite database in WAL mode and the source of truth for
+  job records: `parameters`, queue order, state, progress, timestamps and `error`. Every state
+  change is a transaction, so API readers never see partial writes.
+- **Chunk checkpoints:** Completed encoded chunks, resume manifest and inference state live under
+  `/state/checkpoints/<job-id>/`; transient decode and encode files live under
+  `/state/work/<job-id>/`. The manifest is replaced atomically after each completed chunk and
+  records the immutable job identity (source, output, mode, grain preset, pixel handling and
+  geometry). Completed chunks are reused on resume.
+- **Startup recovery:** The worker reads SQLite, keeps queued jobs queued and paused jobs paused,
+  resumes interrupted `running` jobs from their last completed chunk, discards any incomplete
+  in-flight chunk, and removes orphaned temporary work from terminal jobs.
+- **Cleanup:** Completing, failing or cancelling a job removes its checkpoint and work files.
+  `DELETE /jobs/{id}` also removes its database row; neither ever touches files in `/output`.
+- **Volume requirement:** `/state` must be a local persistent Docker volume (not a network
+  filesystem), with space for in-progress chunks and compile caches (several GiB per film).
+
+## Worker control API
+
+The API is shared by all enhancia workers: its job record contains only generic worker fields, while
+worker-specific settings stay in the job submission. It listens on port `8080`, uses JSON, and
+requires no authentication (internal network only).
+
+| Method   | Path                   | Action                                                       |
+| -------- | ---------------------- | ------------------------------------------------------------ |
+| `GET`    | `/health`              | Return `200 {"status":"ok"}` when the worker is responsive.  |
+| `POST`   | `/jobs`                | Submit a job; return `201` with the job record.              |
+| `GET`    | `/jobs`                | List all job records.                                        |
+| `GET`    | `/jobs/{id}`           | Return one job record.                                       |
+| `POST`   | `/jobs/{id}/pause`     | Pause a `running` job; return its record once paused.        |
+| `POST`   | `/jobs/{id}/resume`    | Resume a `paused` job; return its record.                    |
+| `POST`   | `/jobs/{id}/cancel`    | Cancel a `queued`, `running` or `paused` job; return record. |
+| `DELETE` | `/jobs/{id}`           | Delete a finished/failed/cancelled record (not its outputs). |
+
+Unknown job IDs return `404`. Invalid transitions (for example pausing a completed job or deleting
+an active job) return `409`. Invalid payloads, options or paths return `400`.
+
+### Job record
+
+Every endpoint that returns a job returns the same worker-agnostic shape:
+
+```json
+{
+  "id": "job_01J...",
+  "parameters": {
+    "input": "/input/Sherlock Holmes (2009) - Original.mkv",
+    "output": "/output/Sherlock Holmes (2009) - Upscaled.mkv",
+    "options": { "mode": "4x-3x", "grain_preset": "Classic35", "input_pixels": "native" }
+  },
+  "state": "running",
+  "progress": { "percent": 42, "eta_seconds": 5700 },
+  "error": null,
+  "created_at": "2026-12-23T12:00:00Z",
+  "started_at": "2026-12-23T12:00:03Z",
+  "finished_at": null
+}
+```
+
+| Field                  | Meaning                                                                             |
+| ---------------------- | ----------------------------------------------------------------------------------- |
+| `id`                   | Opaque unique job identifier.                                                       |
+| `parameters`           | Exact submission JSON, persisted and returned unchanged so callers can recover the source MKV, destination and options. |
+| `state`                | One of the six states above.                                                        |
+| `progress.percent`     | Overall completion, `0`–`100`. Never decreases; reaches `100` only on `completed`.  |
+| `progress.eta_seconds` | Whole seconds remaining while running, or `null` when unknown (queued, paused, done). |
+| `error`                | `null`, or a human-readable message when `state` is `failed`.                       |
+| `created_at` / `started_at` / `finished_at` | RFC 3339 UTC timestamps; `null` if not reached.        |
+
+### Submitting a job
+
+```json
+POST /jobs
+{
+  "input": "/input/Sherlock Holmes (2009) - Original.mkv",
+  "output": "/output/Sherlock Holmes (2009) - Upscaled.mkv",
+  "options": {
+    "mode": "4x-3x",
+    "grain_preset": "Classic35",
+    "input_pixels": "native"
+  }
+}
+```
+
+- `input` (required): absolute path to an existing MKV under the read-only `/input` mount. Any
+  standard video MKV with one video stream is accepted; audio, subtitle, chapter and attachment
+  tracks are optional.
+- `output` (optional): absolute `.mkv` path under `/output`, which must not already exist. Defaults
+  to `/output/<input stem> - Upscaled.mkv`.
+- `options` (optional): defaults are used when omitted. Unknown option keys are rejected, and any
+  requested output path must not already exist.
+
+| Option          | Default    | Meaning                                                                    |
+| --------------- | ---------- | -------------------------------------------------------------------------- |
+| `mode`          | `4x-3x`    | Output display scale: `4x`, `4x-2x` or `4x-3x`.                            |
+| `grain_preset`  | `Classic35`| Bundled AV1 FGS preset name (case-insensitive); `None` disables grain.     |
+| `input_pixels`  | `native`   | `native` feeds storage active pixels to the model; `square` pre-normalizes to square pixels. |
+
+Encoder settings (AV1 10-bit, SVT-AV1 preset/CRF), chunking and model settings are container
+configuration, not job options. Media validation errors fail the job with a readable `error`.
+
+### Direct CLI
+
+The same engine is available directly from the command line for non-containerized local use. It
+uses the same media behavior, defaults, options, resumable chunks, verification and
+never-overwrite safety as the worker, without requiring the HTTP API or `/state` service. It prints
+progress and exits non-zero on failure.
+
+## Upscaling quality and media behavior
+
+- **Automatic by default.** A job with no options produces a correct result with no per-film
+  config. Display geometry, SAR, active picture, static black bars, deinterlacing and frame cadence
+  are detected from the source.
+- **Full-canvas output.** Static black bars are excluded from model computation and restored as
+  clean black bars on a full source-derived canvas. Output dimensions are the source display
+  geometry multiplied by the mode scale: 4×, 2× or 3×. For example, a 720×576 PAL source with SAR
+  64:45 has a 1024×576 display canvas; `4x-3x` produces 3072×1728.
+- **Modes.** RealViformer always runs raw 4× on the active raster. `4x` keeps the full 4× result;
+  `4x-2x` and `4x-3x` Lanczos-downscale it to the 2× or 3× display canvas. Active crops are
+  reflect-padded to a multiple of 4 for the model and cropped back afterward.
+- **Native anamorphic pixels.** By default, non-square-SAR sources feed native storage active pixels
+  directly to RealViformer and resize the result to the square-pixel display target; no pre-model
+  SAR resample occurs. `square` pre-normalizes to square-pixel display pixels before the model.
+- **Deinterlacing.** Interlaced sources are deinterlaced automatically before model input;
+  progressive sources are left untouched.
+- **Raw model only.** No pre-cleaning, deblocking, denoising or alternate upscalers. Runtime
+  optimizations preserve raw RealViformer behavior.
+- **Fixed AV1 encoding.** Output is one AV1 10-bit `yuv420p10le` video stream, BT.709 limited-range,
+  matching the source frame count and nominal frame rate, encoded with SVT-AV1 preset 3, CRF 32,
+  `tune=0` and variance boost enabled.
+- **Default film grain.** AV1 film grain synthesis is enabled by default with the fixed authored
+  `Classic35` preset (Fujifilm Eterna 250D); seeds advance consistently across chunks. Other
+  bundled grav1synth presets may be selected, or `None` disables grain cleanly.
+- **Stream and metadata preservation.** All non-video streams are copied bit-for-bit in original
+  order, preserving language, titles, default/forced flags, audio codecs and subtitles. Chapters,
+  attachments and tags are preserved; source video timing offsets are honored.
+- **Automatic verification.** Before publishing, the output is checked for AV1 10-bit format,
+  dimensions, frame count, frame rate, colour tags and preserved non-video streams, plus film grain
+  parameters when grain is enabled. A failed job publishes no partial final output.
+- **Regression gate.** Tests covering API lifecycle and resume, CLI resume, geometry/native-pixel
+  handling, interlace, stream preservation, film grain (including chunk continuity and `None`) and
+  output verification must pass before release.
+- **Regression fixtures.** Tiny smoke fixtures may live in the repository; larger video clips are
+  stored as assets on pinned GitHub releases (under the 2 GiB per-file limit), with checksums
+  recorded in the repository. CI fetches only the clips it needs and verifies checksums; Actions
+  artifacts are never the source of truth.
+
+## Container and resources
+
+- **Image:** `enhancia-realviformer` contains the code, Python environment, `ffmpeg`, `mkvmerge`,
+  `SvtAv1EncApp`, RealViformer weights and bundled grain presets. It needs no network access at
+  runtime. Build inputs follow the rules below.
+- **GPU:** NVIDIA GPU required, with at least **12 GB VRAM** (RTX 4090 / 24 GB class tested at
+  roughly 9 GB). No CPU fallback. Inference GPU memory and workflow RAM are held only while a job is
+  actively running.
+- **Mounts:** `/input` read-only for source MKVs; `/output` read-write for results; `/state`
+  read-write local persistent volume for the SQLite database, chunk checkpoints and work files.
+- **Ports:** `8080` for the control API. No model server port is exposed.
+- **Lifecycle:** `SIGTERM` stops promptly, discards only an in-flight chunk, keeps completed chunks
+  and exits cleanly; the next start resumes automatically. Docker health checks use `GET /health`.
+
+## Build reproducibility and artifact availability
+
+The image is built once and runs offline. Builds rely on official package managers and upstream
+distribution channels, with versions pinned so a build can be repeated.
+
+- **Official package managers.** Use an official base image (for example NVIDIA CUDA on Ubuntu),
+  install OS tools including `ffmpeg`, `mkvtoolnix` and SVT-AV1 with `apt`, and install Python
+  dependencies (including the pinned PyTorch CUDA build) from official indexes with `pip` from a
+  pinned requirements file.
+- **Model and presets.** RealViformer `weights.pth` (SHA-256
+  `25d49a0128b1ecf218d8717b8a4041748b7fde25d8defb4ce82e53f120de9804`) is stored as a pinned
+  GitHub Release asset and downloaded into the image during build. The MIT-licensed grav1synth
+  grain presets are vendored in the repository with their license and notice.
+- **Pinning.** Pin Python package versions, the base image version, the PyTorch/CUDA build,
+  upstream release versions or commits, and GitHub Release asset tags/checksums. Never use `latest`
+  or floating branches at runtime.
+- **Production subset only.** Only runtime-required assets are copied into the image; experiment
+  outputs, helper scripts, caches and local test artifacts are not included.
+- **No runtime downloads.** The running container never fetches code, models, presets or data.
+
+## CI/CD and releases
+
+GitHub Actions runs CI and publishes release images to GitHub Container Registry.
+
+- **Continuous integration.** Every pull request and push runs the regression tests and builds the
+  Docker image without pushing it. A failed test or build blocks release.
+- **Release pipeline.** Publishing a GitHub release triggers a workflow that builds the image from
+  the released commit, reruns the tests, and pushes it to
+  `ghcr.io/<owner>/enhancia-realviformer` with the release tag (for example `v1.2.3`) plus `latest`
+  for stable releases. It uses the workflow's built-in `GITHUB_TOKEN` with `packages: write`; no
+  personal access token is stored.
+- **Platform and runner.** Images are `linux/amd64` for NVIDIA GPUs. Building needs no GPU, but the
+  runner needs enough disk for the CUDA base image, baked weights and image layers; use a larger
+  GitHub runner or self-hosted builder if the standard runner is too small.
+- **Release notes.** Each release names the published image reference and version.
+
+## Non-goals
+
+- Parallel job execution; a paused job holds the single worker slot.
+- CPU-only execution or alternate upscalers/models.
+- Upload/download of media through HTTP; files move through mounted volumes.
+- Editing or transcoding source video/audio/subtitle content.
+- Custom grain tables, arbitrary encoder tuning, or per-film model configuration.
+- Preserving variable-frame-rate timing; output uses the source nominal frame rate and frame count.
+- Authentication, TLS or multi-tenancy.
