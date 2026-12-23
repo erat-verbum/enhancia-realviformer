@@ -1,0 +1,160 @@
+{
+  "release_tag": "fixtures-v1",
+  "base_url": "https://github.com/erat-verbum/enhancia-realviformer/releases/download/fixtures-v1",
+  "assets": {
+    "castle_in_the_sky_10s.mkv": {
+      "size": 8734290,
+      "sha256": "1732ee1dac76455dbf9996f8f82992b9bcb59e74687289cff3a0f5efc9f22b23"
+    },
+    "how_to_train_your_dragon_the_hidden_world_10s.mkv": {
+      "size": 7122763,
+      "sha256": "621f3f34c75ef458fcd322190d52cabcf2ec8d68a8ffc36d1849d4403a3ce106"
+    },
+    "i_heard_the_bells_10s.mkv": {
+      "size": 9505446,
+      "sha256": "d06fff67cf761edb12079872912cc71c8528b87604c62af5a78192415ff00bc0"
+    },
+    "lotr_return_of_the_king_10s.mkv": {
+      "size": 7946205,
+      "sha256": "bc84995d47ec00628d6f4801bfb4bfe568419ae48a03cff6476a36abdbcf5bd9"
+    },
+    "lotr_the_fellowship_of_the_ring_10s.mkv": {
+      "size": 6292440,
+      "sha256": "5f67bcbf21ac552a748b6f6d9267bc1532362bc6f4d091720424edfb9a726ae6"
+    },
+    "pacific_rim_uprising_10s.mkv": {
+      "size": 9510223,
+      "sha256": "4425ff08151b959ee30eb8945540a59b8cba30ff71c15375d000c7d3bfca16bd"
+    }
+  },
+  "cases": [
+    {
+      "name": "castle_interlaced_native_4x3_grain",
+      "fixture": "castle_in_the_sky_10s.mkv",
+      "mode": "4x-3x",
+      "grain_preset": "Classic35",
+      "input_pixels": "native",
+      "expected": {
+        "width": 3072,
+        "height": 1728,
+        "fps": "25/1",
+        "frames": 252,
+        "audio": 2,
+        "subtitle": 0,
+        "chapters": 1,
+        "grain": true
+      },
+      "quality": {
+        "min_psnr_db": 27.0,
+        "min_ssim": 0.88
+      }
+    },
+    {
+      "name": "dragon_letterbox_square_4x3_no_grain",
+      "fixture": "how_to_train_your_dragon_the_hidden_world_10s.mkv",
+      "mode": "4x-3x",
+      "grain_preset": null,
+      "input_pixels": "square",
+      "expected": {
+        "width": 3072,
+        "height": 1728,
+        "fps": "25/1",
+        "frames": 252,
+        "audio": 3,
+        "subtitle": 0,
+        "chapters": 1,
+        "grain": false
+      },
+      "quality": {
+        "min_psnr_db": 39.0,
+        "min_ssim": 0.95
+      }
+    },
+    {
+      "name": "bells_anamorphic_native_4x3_chunked_grain",
+      "fixture": "i_heard_the_bells_10s.mkv",
+      "mode": "4x-3x",
+      "grain_preset": "Classic35",
+      "input_pixels": "native",
+      "chunk_seconds": 0.35,
+      "min_chunks": 5,
+      "expected": {
+        "width": 2562,
+        "height": 1440,
+        "fps": "24000/1001",
+        "frames": 238,
+        "audio": 1,
+        "subtitle": 0,
+        "chapters": 1,
+        "grain": true
+      },
+      "quality": {
+        "min_psnr_db": 39.0,
+        "min_ssim": 0.91
+      }
+    },
+    {
+      "name": "fellowship_interlaced_square_4x_grain_subs",
+      "fixture": "lotr_the_fellowship_of_the_ring_10s.mkv",
+      "mode": "4x",
+      "grain_preset": "Classic35",
+      "input_pixels": "square",
+      "expected": {
+        "width": 4096,
+        "height": 2304,
+        "fps": "25/1",
+        "frames": 252,
+        "audio": 1,
+        "subtitle": 2,
+        "chapters": 1,
+        "grain": true
+      },
+      "quality": {
+        "min_psnr_db": 34.0,
+        "min_ssim": 0.88
+      }
+    },
+    {
+      "name": "return_king_interlaced_native_4x2x_no_grain",
+      "fixture": "lotr_return_of_the_king_10s.mkv",
+      "mode": "4x-2x",
+      "grain_preset": null,
+      "input_pixels": "native",
+      "expected": {
+        "width": 2048,
+        "height": 1152,
+        "fps": "25/1",
+        "frames": 253,
+        "audio": 1,
+        "subtitle": 0,
+        "chapters": 1,
+        "grain": false
+      },
+      "quality": {
+        "min_psnr_db": 36.0,
+        "min_ssim": 0.94
+      }
+    },
+    {
+      "name": "pacific_rim_progressive_native_4x3_multi_audio",
+      "fixture": "pacific_rim_uprising_10s.mkv",
+      "mode": "4x-3x",
+      "grain_preset": "Classic35",
+      "input_pixels": "native",
+      "expected": {
+        "width": 3072,
+        "height": 1728,
+        "fps": "25/1",
+        "frames": 251,
+        "audio": 7,
+        "subtitle": 0,
+        "chapters": 1,
+        "grain": true
+      },
+      "quality": {
+        "min_psnr_db": 34.0,
+        "min_ssim": 0.93
+      }
+    }
+  ]
+}

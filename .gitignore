@@ -1,0 +1,29 @@
+# Local runtime artifacts, outputs and third-party media/weights
+/.cache/
+/outputs/
+/weights/*
+/state/
+/input/
+/output/
+.*.realviformer/
+/scripts/*
+!/scripts/fetch_fixtures.py
+
+# Local fixture downloads if pointed at another directory
+/tests/fixtures/*.mkv
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local environment and editor files
+.env
+.DS_Store
+.idea/
+.vscode/

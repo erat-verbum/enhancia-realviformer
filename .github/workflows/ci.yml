@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-test.txt
+      - name: Run default code tests
+        run: python -m unittest discover -s tests -t . -v
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h /
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image without pushing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          tags: enhancia-realviformer:ci
+          build-args: |
+            WEIGHTS_RELEASE_TAG=weights-v1
+            WEIGHTS_SHA256=25d49a0128b1ecf218d8717b8a4041748b7fde25d8defb4ce82e53f120de9804
+            WEIGHTS_BASE_URL=https://github.com/${{ github.repository }}/releases/download
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

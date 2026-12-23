@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  WEIGHTS_RELEASE_TAG: weights-v1
+  WEIGHTS_SHA256: 25d49a0128b1ecf218d8717b8a4041748b7fde25d8defb4ce82e53f120de9804
+
+jobs:
+  test:
+    if: startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-test.txt
+      - name: Run default code tests
+        run: python -m unittest discover -s tests -t . -v
+
+  media-regression:
+    if: startsWith(github.event.release.tag_name, 'v')
+    needs: test
+    runs-on: [self-hosted, linux, x64, gpu]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check media tools
+        run: |
+          for tool in ffmpeg ffprobe mkvmerge SvtAv1EncApp; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Missing required media tool: $tool" >&2
+              exit 1
+            fi
+          done
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Fetch pinned weights
+        run: |
+          mkdir -p weights
+          curl -fsSL --retry 3 \
+            "https://github.com/${{ github.repository }}/releases/download/${WEIGHTS_RELEASE_TAG}/weights.pth" \
+            -o weights/weights.pth
+          echo "${WEIGHTS_SHA256}  weights/weights.pth" | sha256sum -c -
+      - name: Fetch pinned regression fixtures
+        run: python scripts/fetch_fixtures.py --dest .cache/fixtures
+      - name: Run GPU media regression tests
+        env:
+          REALVIFORMER_MEDIA_TESTS: "1"
+          REALVIFORMER_FIXTURE_DIR: ${{ github.workspace }}/.cache/fixtures
+        run: python -m unittest tests.test_media_regression -v
+
+  publish:
+    if: startsWith(github.event.release.tag_name, 'v')
+    needs: [test, media-regression]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h /
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/enhancia-realviformer
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ github.event.release.prerelease == false }}
+      - name: Build and publish image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            WEIGHTS_RELEASE_TAG=${{ env.WEIGHTS_RELEASE_TAG }}
+            WEIGHTS_SHA256=${{ env.WEIGHTS_SHA256 }}
+            WEIGHTS_BASE_URL=https://github.com/${{ github.repository }}/releases/download
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Add image reference to release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/enhancia-realviformer:${{ github.event.release.tag_name }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" --repo "$REPO" --json body -q .body > /tmp/release-body.md
+          if ! grep -Fq "$IMAGE" /tmp/release-body.md; then
+            printf '\n\nDocker image: `%s` (version `%s`)\n' "$IMAGE" "$TAG" >> /tmp/release-body.md
+            gh release edit "$TAG" --repo "$REPO" --notes-file /tmp/release-body.md
+          fi
