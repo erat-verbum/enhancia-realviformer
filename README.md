@@ -149,9 +149,11 @@ persistence, FIFO worker lifecycle/pause/resume/cancel/recovery, HTTP API and CL
 never-overwrite publishing, utf-8/metadata edge cases, fixture fetch HTTP/checksum verification,
 and chunk-resume manifest handling with stubbed execution.
 
-Real GPU media regression tests are opt-in and run before release on a GPU runner. The runner needs
-a CUDA GPU, PyTorch/torch dependencies from `requirements.txt`, `ffmpeg`/`ffprobe`, `mkvmerge`, a
-compatible `SvtAv1EncApp`, the pinned weights, and the pinned fixtures:
+Real GPU media regression tests are opt-in and must be run locally on a GPU-enabled machine before
+publishing a release (or on an optional self-hosted runner). Standard GitHub-hosted runners have no
+GPU. The machine needs a CUDA GPU, PyTorch/torch dependencies from `requirements.txt`,
+`ffmpeg`/`ffprobe`, `mkvmerge`, a compatible `SvtAv1EncApp`, the pinned weights, and the pinned
+fixtures:
 
 ```bash
 python3 scripts/fetch_fixtures.py
@@ -182,13 +184,14 @@ python3 -m enhancia_realviformer serve --host 127.0.0.1 --port 8080
 docker build -t enhancia-realviformer .
 ```
 
-CI runs default code tests and a non-pushing Docker build on every pull request and push. Publishing
-a versioned GitHub Release (tag beginning with `v`) reruns default tests and the GPU media
-regression suite, then builds and pushes
-`ghcr.io/<owner>/enhancia-realviformer:<release-tag>` (plus `latest` for stable releases) using the
-workflow's `GITHUB_TOKEN` with `packages: write`, and adds the image reference and version to the
-release notes. Asset-only release tags (`weights-v1`, `fixtures-v1`) do not trigger image
-publishing.
+CI runs default code tests and a non-pushing Docker build on every pull request and push. For a
+versioned release (tag beginning with `v`, e.g. `v0.1`), run the local GPU media regression suite at
+the release commit first (a draft release does not trigger workflows until published), then publish.
+The release workflow reruns default tests, builds and pushes
+`ghcr.io/<owner>/enhancia-realviformer` with the release tag (`v0.1`), bare semver (`0.1`), and
+`latest` for stable releases using the workflow's `GITHUB_TOKEN` with `packages: write`, then adds
+the image references and version to the release notes. Asset-only release tags (`weights-v1`,
+`fixtures-v1`) do not trigger image publishing.
 
 ## Layout
 

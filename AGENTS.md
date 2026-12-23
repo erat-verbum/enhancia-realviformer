@@ -105,7 +105,7 @@ python3 -m enhancia_realviformer upscale input.mkv -o output.mkv
 # Worker server without container
 python3 -m enhancia_realviformer serve --host 127.0.0.1 --port 8080
 
-# Media regression (GPU runner; weights + fixtures required)
+# Media regression (local GPU machine; weights + fixtures required; run before release)
 python3 scripts/fetch_fixtures.py
 REALVIFORMER_MEDIA_TESTS=1 python3 -m unittest tests.test_media_regression -v
 
@@ -136,7 +136,8 @@ long upscale is running on the same GPU.
   `REALVIFORMER_MEDIA_TESTS=1`. They verify real CLI/worker API jobs, pause/resume/cancel and
   SIGKILL resume, bit-for-bit non-video stream/attachment preservation, track flags/chapters/tags,
   optimized-vs-eager parity, chunk-boundary grain seed continuity, and quality metrics against
-  pinned thresholds. New real failures should get a fixture/regression case in
+  pinned thresholds. Run them locally on a GPU-enabled machine before publishing a release;
+  standard GitHub-hosted CI has no GPU. New real failures should get a fixture/regression case in
   `tests/fixtures/manifest.json` and a test assertion.
 - Fixture manifest checks (`tests/test_fixture_manifest.py`) validate schema and pinned checksums
   without network access, including offline checks of the fetch helper. `scripts/fetch_fixtures.py`

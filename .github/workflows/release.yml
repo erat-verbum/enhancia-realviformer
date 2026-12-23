@@ -27,45 +27,9 @@ jobs:
       - name: Run default code tests
         run: python -m unittest discover -s tests -t . -v
 
-  media-regression:
-    if: startsWith(github.event.release.tag_name, 'v')
-    needs: test
-    runs-on: [self-hosted, linux, x64, gpu]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.release.tag_name }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Check media tools
-        run: |
-          for tool in ffmpeg ffprobe mkvmerge SvtAv1EncApp; do
-            if ! command -v "$tool" >/dev/null 2>&1; then
-              echo "Missing required media tool: $tool" >&2
-              exit 1
-            fi
-          done
-      - name: Install runtime dependencies
-        run: python -m pip install -r requirements.txt
-      - name: Fetch pinned weights
-        run: |
-          mkdir -p weights
-          curl -fsSL --retry 3 \
-            "https://github.com/${{ github.repository }}/releases/download/${WEIGHTS_RELEASE_TAG}/weights.pth" \
-            -o weights/weights.pth
-          echo "${WEIGHTS_SHA256}  weights/weights.pth" | sha256sum -c -
-      - name: Fetch pinned regression fixtures
-        run: python scripts/fetch_fixtures.py --dest .cache/fixtures
-      - name: Run GPU media regression tests
-        env:
-          REALVIFORMER_MEDIA_TESTS: "1"
-          REALVIFORMER_FIXTURE_DIR: ${{ github.workspace }}/.cache/fixtures
-        run: python -m unittest tests.test_media_regression -v
-
   publish:
     if: startsWith(github.event.release.tag_name, 'v')
-    needs: [test, media-regression]
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -93,6 +57,7 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/enhancia-realviformer
           tags: |
             type=ref,event=tag
+            type=semver,pattern={{version}}
             type=raw,value=latest,enable=${{ github.event.release.prerelease == false }}
       - name: Build and publish image
         uses: docker/build-push-action@v6
@@ -111,12 +76,23 @@ jobs:
       - name: Add image reference to release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/enhancia-realviformer:${{ github.event.release.tag_name }}
           TAG: ${{ github.event.release.tag_name }}
           REPO: ${{ github.repository }}
+          IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/enhancia-realviformer
+          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           gh release view "$TAG" --repo "$REPO" --json body -q .body > /tmp/release-body.md
-          if ! grep -Fq "$IMAGE" /tmp/release-body.md; then
-            printf '\n\nDocker image: `%s` (version `%s`)\n' "$IMAGE" "$TAG" >> /tmp/release-body.md
+          MARKER="$IMAGE_REPO:$TAG"
+          if ! grep -Fq "$MARKER" /tmp/release-body.md; then
+            {
+              printf '\n\nDocker image (version `%s`):\n' "$TAG"
+              printf -- '- `%s:%s`\n' "$IMAGE_REPO" "$TAG"
+              if [ "${TAG#v}" != "$TAG" ]; then
+                printf -- '- `%s:%s`\n' "$IMAGE_REPO" "${TAG#v}"
+              fi
+              if [ "$PRERELEASE" = "false" ]; then
+                printf -- '- `%s:latest`\n' "$IMAGE_REPO"
+              fi
+            } >> /tmp/release-body.md
             gh release edit "$TAG" --repo "$REPO" --notes-file /tmp/release-body.md
           fi
