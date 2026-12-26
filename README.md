@@ -185,10 +185,10 @@ docker build -t enhancia-realviformer .
 ```
 
 CI runs default code tests and a non-pushing Docker build on every pull request and push. For a
-versioned release (tag beginning with `v`, e.g. `v0.1`), run the local GPU media regression suite at
-the release commit first (a draft release does not trigger workflows until published), then publish.
-The release workflow reruns default tests, builds and pushes
-`ghcr.io/<owner>/enhancia-realviformer` with the release tag (`v0.1`), bare semver (`0.1`), and
+versioned release (tag beginning with `v`, e.g. `v0.1.0`), run the local GPU media regression suite
+at the release commit first (a draft release does not trigger workflows until published), then
+publish. The release workflow reruns default tests, builds and pushes
+`ghcr.io/<owner>/enhancia-realviformer` with the release tag (`v0.1.0`), bare semver (`0.1.0`), and
 `latest` for stable releases using the workflow's `GITHUB_TOKEN` with `packages: write`, then adds
 the image references and version to the release notes. Asset-only release tags (`weights-v1`,
 `fixtures-v1`) do not trigger image publishing.
