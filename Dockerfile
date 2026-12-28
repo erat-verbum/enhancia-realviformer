@@ -73,6 +73,7 @@ COPY archs /app/archs
 COPY enhancia_realviformer /app/enhancia_realviformer
 COPY grain_presets /app/grain_presets
 COPY dvd_upscale.py /app/dvd_upscale.py
+COPY LICENSE /app/LICENSE
 
 RUN mkdir -p /app/weights /input /output /state/cache \
     && curl -fsSL --retry 3 \

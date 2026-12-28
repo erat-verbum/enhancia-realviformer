@@ -2,9 +2,9 @@
 
 Dockerized single-GPU worker and direct CLI that upscales one video MKV with raw
 [RealViformer](https://github.com/Yuehan717/RealViformer) (4×) and writes a new AV1 10-bit MKV.
-It runs one job at a time, supports pause/resume/cancel, persists jobs and resumable chunk
-checkpoints in `/state`, preserves all non-video streams and metadata, enables AV1 film grain by
-default, and **never modifies the source MKV**.
+It runs one job at a time, supports suspend/preemption with slot release, pause/resume/cancel,
+persists jobs and resumable chunk checkpoints in `/state`, preserves all non-video streams and
+metadata, enables AV1 film grain by default, and **never modifies the source MKV**.
 
 - Product contract: [`REQUIREMENTS.md`](REQUIREMENTS.md)
 - Contributor / agent guide: [`AGENTS.md`](AGENTS.md)
@@ -65,6 +65,7 @@ curl -X POST http://localhost:8080/jobs \
 curl http://localhost:8080/jobs
 curl http://localhost:8080/jobs/<job-id>
 curl -X POST http://localhost:8080/jobs/<job-id>/pause
+curl -X POST http://localhost:8080/jobs/<job-id>/suspend
 curl -X POST http://localhost:8080/jobs/<job-id>/resume
 curl -X POST http://localhost:8080/jobs/<job-id>/cancel
 curl -X DELETE http://localhost:8080/jobs/<job-id>
@@ -91,6 +92,7 @@ enhancia-realviformer --url http://127.0.0.1:8080 submit "/input/movie.mkv" --mo
 enhancia-realviformer list
 enhancia-realviformer status <job-id>
 enhancia-realviformer pause <job-id>
+enhancia-realviformer suspend <job-id>
 enhancia-realviformer resume <job-id>
 enhancia-realviformer cancel <job-id>
 enhancia-realviformer delete <job-id>
@@ -107,6 +109,10 @@ python3 -m enhancia_realviformer upscale "/path/to/input.mkv" \
   -o "/path/to/output.mkv" --mode 4x-3x --grain-preset Classic35 --input-pixels native
 ```
 
+- Output is always tagged and encoded as BT.709 limited range. Sources with explicit non-BT.709
+  primaries/transfer (such as PAL `bt470bg` or NTSC `smpte170m` DVDs) are color-converted to
+  BT.709 before model input; HDR PQ/HLG sources are tone-mapped to SDR BT.709 first. BT.709 and
+  untagged sources keep the previous behavior.
 - Output defaults to `<input stem> - Upscaled.mkv` beside the input; an existing output is
   never overwritten.
 - Completed chunks are saved under a hidden `.<output stem>.realviformer/` directory beside the
@@ -144,16 +150,16 @@ python3 -m pip install -r requirements-test.txt
 python3 -m unittest discover -s tests -t . -v
 ```
 
-They cover geometry/layout math, grain presets and chunk seeds, submission validation, SQLite
-persistence, FIFO worker lifecycle/pause/resume/cancel/recovery, HTTP API and CLI paths, atomic
-never-overwrite publishing, utf-8/metadata edge cases, fixture fetch HTTP/checksum verification,
-and chunk-resume manifest handling with stubbed execution.
+They cover geometry/layout math, BT.709 color-conversion decisions, grain presets and chunk seeds,
+submission validation, SQLite persistence, FIFO worker lifecycle with suspend-slot release and
+pause/resume/cancel/recovery, HTTP API and CLI paths, atomic never-overwrite publishing,
+utf-8/metadata edge cases, fixture fetch HTTP/checksum verification, and chunk-resume manifest
+handling with stubbed execution.
 
 Real GPU media regression tests are opt-in and must be run locally on a GPU-enabled machine before
-publishing a release (or on an optional self-hosted runner). Standard GitHub-hosted runners have no
-GPU. The machine needs a CUDA GPU, PyTorch/torch dependencies from `requirements.txt`,
-`ffmpeg`/`ffprobe`, `mkvmerge`, a compatible `SvtAv1EncApp`, the pinned weights, and the pinned
-fixtures:
+publishing a release. Standard GitHub-hosted runners have no GPU. The machine needs a CUDA GPU,
+PyTorch/torch dependencies from `requirements.txt`, `ffmpeg`/`ffprobe`, `mkvmerge`, a compatible
+`SvtAv1EncApp`, the pinned weights, and the pinned fixtures:
 
 ```bash
 python3 scripts/fetch_fixtures.py
@@ -163,12 +169,13 @@ REALVIFORMER_MEDIA_TESTS=1 python3 -m unittest tests.test_media_regression -v
 Fixtures default to `.cache/fixtures`; set `REALVIFORMER_FIXTURE_DIR` to use another directory, or
 run `python3 scripts/fetch_fixtures.py --check` to verify existing files offline. The curated clips
 are stored as pinned GitHub Release assets on tag `fixtures-v1`; URLs, sizes and SHA-256 checksums
-are recorded in [`tests/fixtures/manifest.json`](tests/fixtures/manifest.json). CI fetches only the
-assets it needs and verifies checksums. GitHub Actions artifacts are never the source of truth for
-fixtures or weights.
+are recorded in [`tests/fixtures/manifest.json`](tests/fixtures/manifest.json). The default test
+suite validates the fixture manifest and fetch helper offline without downloading assets; GPU
+media runs fetch and verify the pinned assets locally. GitHub Actions artifacts are never the source
+of truth for fixtures or weights.
 
-The GPU suite covers real CLI and worker API jobs, pause/resume/cancel with real inference,
-SIGKILL interruption and resume, bit-for-bit non-video stream and attachment preservation,
+The GPU suite covers real CLI and worker API jobs, suspend/resume, pause/resume/cancel with real
+inference, SIGKILL interruption and resume, bit-for-bit non-video stream and attachment preservation,
 forced/default track flags, chapters and Unicode tags, optimized-vs-eager model parity, grain
 continuity across chunks, and decoded-frame PSNR/SSIM against pinned thresholds.
 
@@ -185,13 +192,14 @@ docker build -t enhancia-realviformer .
 ```
 
 CI runs default code tests and a non-pushing Docker build on every pull request and push. For a
-versioned release (tag beginning with `v`, e.g. `v0.1.0`), run the local GPU media regression suite
-at the release commit first (a draft release does not trigger workflows until published), then
-publish. The release workflow reruns default tests, builds and pushes
-`ghcr.io/<owner>/enhancia-realviformer` with the release tag (`v0.1.0`), bare semver (`0.1.0`), and
-`latest` for stable releases using the workflow's `GITHUB_TOKEN` with `packages: write`, then adds
-the image references and version to the release notes. Asset-only release tags (`weights-v1`,
-`fixtures-v1`) do not trigger image publishing.
+versioned release (semver tag beginning with `v`, e.g. `v1.2.3`), update
+`enhancia_realviformer.__version__` to match, run the local GPU media regression suite at the
+release commit first (a draft release does not trigger workflows until published), then publish.
+The release workflow verifies the tag matches the package version, reruns default tests, builds and
+pushes `ghcr.io/<owner>/enhancia-realviformer` with the release tag (`v1.2.3`), bare semver
+(`1.2.3`), and `latest` for stable releases using the workflow's `GITHUB_TOKEN` with
+`packages: write`, then adds the image references and version to the release notes. Non-semver
+asset tags (`weights-v1`, `fixtures-v1`) do not trigger image publishing.
 
 ## Layout
 
@@ -200,7 +208,7 @@ enhancia_realviformer/
   api.py          HTTP control API (stdlib ThreadingHTTPServer)
   cli.py          worker server, direct local upscale and thin API client
   config.py       environment/container paths
-  control.py      cooperative pause/cancel/shutdown flags
+  control.py      cooperative suspend/pause/cancel/shutdown flags
   converter.py    worker adapter for one persisted job
   errors.py       domain validation/conflict/not-found errors
   checkpoints.py  resumable chunk manifest, completed chunks and state snapshots

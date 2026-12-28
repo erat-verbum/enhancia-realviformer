@@ -110,6 +110,115 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(manager.store.work_dir(job1["id"]).exists())
         self.assertFalse(manager.store.checkpoint_dir(job1["id"]).exists())
 
+    def test_suspend_releases_slot_keeps_checkpoints_and_resume_continues(self):
+        gate = threading.Event()
+        fake = FakeConverter(complete_event=gate)
+        manager = self.new_manager(fake)
+        manager.start()
+        job1 = manager.submit({"input": str(self.mkv)})
+        wait_until(lambda: manager.get_job(job1["id"])["state"] == "running")
+        wait_until(lambda: fake.active == 1)
+        wait_until(lambda: manager.get_job(job1["id"])["progress"]["percent"] == 25)
+
+        suspended = manager.suspend(job1["id"])
+        self.assertEqual(suspended["state"], "suspended")
+        self.assertEqual(
+            suspended["progress"], {"percent": 25, "eta_seconds": None}
+        )
+        self.assertEqual(fake.active, 0)
+        self.assertTrue(
+            (manager.store.checkpoint_dir(job1["id"]) / "manifest.json").exists()
+        )
+        # The suspended job does not hold the slot: newly queued work starts.
+        job2 = manager.submit(
+            {"input": str(self.mkv), "output": str(Path(self.config.output_dir) / "b.mkv")}
+        )
+        wait_until(lambda: manager.get_job(job2["id"])["state"] == "running")
+        wait_until(lambda: fake.active == 1)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fake.max_active, 1)
+
+        gate.set()
+        wait_until(lambda: manager.get_job(job2["id"])["state"] == "completed")
+        # Resuming a suspended job starts the same job again from its checkpoint.
+        resumed = manager.resume(job1["id"])
+        self.assertEqual(resumed["state"], "running")
+        wait_until(lambda: manager.get_job(job1["id"])["state"] == "completed")
+        self.assertEqual(
+            [c["job_id"] for c in fake.calls], [job1["id"], job2["id"], job1["id"]]
+        )
+        self.assertEqual(fake.calls[2]["previous_calls"], 1)
+        self.assertFalse(manager.store.work_dir(job1["id"]).exists())
+        self.assertFalse(manager.store.checkpoint_dir(job1["id"]).exists())
+
+    def test_resume_suspended_queues_when_slot_busy(self):
+        fake = FakeConverter(complete_event=threading.Event())
+        manager = self.new_manager(fake)
+        manager.start()
+        job1 = manager.submit({"input": str(self.mkv)})
+        wait_until(lambda: manager.get_job(job1["id"])["state"] == "running")
+        wait_until(lambda: fake.active == 1)
+        manager.suspend(job1["id"])
+        job2 = manager.submit(
+            {"input": str(self.mkv), "output": str(Path(self.config.output_dir) / "b.mkv")}
+        )
+        wait_until(lambda: manager.get_job(job2["id"])["state"] == "running")
+        resumed = manager.resume(job1["id"])
+        self.assertEqual(resumed["state"], "queued")
+        manager.cancel(job2["id"])
+        wait_until(lambda: manager.get_job(job1["id"])["state"] == "running")
+        manager.cancel(job1["id"])
+        self.assertEqual(manager.get_job(job1["id"])["state"], "cancelled")
+
+    def test_resume_suspended_respects_earlier_queued_job(self):
+        store = JobStore(self.config)
+        earlier = store.create_job({
+            "input": str(self.mkv),
+            "output": str(Path(self.config.output_dir) / "earlier.mkv"),
+        })
+        later = store.create_job({
+            "input": str(self.mkv),
+            "output": str(Path(self.config.output_dir) / "later.mkv"),
+        })
+        store.claim_queued(later["id"])
+        store.suspend_running(later["id"])
+        store.close()
+        fake = FakeConverter()
+        manager = self.new_manager(fake)
+        resumed = manager.resume(later["id"])
+        self.assertEqual(resumed["state"], "queued")
+        manager.start()
+        wait_until(
+            lambda: manager.get_job(earlier["id"])["state"] == "completed"
+            and manager.get_job(later["id"])["state"] == "completed"
+        )
+        self.assertEqual(
+            [call["job_id"] for call in fake.calls],
+            [earlier["id"], later["id"]],
+        )
+        self.assertIsNotNone(manager.get_job(later["id"])["started_at"])
+
+    def test_cancel_suspended_job_cleans_files(self):
+        fake = FakeConverter(complete_event=threading.Event())
+        manager = self.new_manager(fake)
+        manager.start()
+        job = manager.submit({"input": str(self.mkv)})
+        wait_until(lambda: manager.get_job(job["id"])["state"] == "running")
+        wait_until(lambda: fake.active == 1)
+        manager.suspend(job["id"])
+        self.assertTrue(
+            (manager.store.checkpoint_dir(job["id"]) / "manifest.json").exists()
+        )
+        cancelled = manager.cancel(job["id"])
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertIsNotNone(cancelled["finished_at"])
+        self.assertFalse(manager.store.work_dir(job["id"]).exists())
+        self.assertFalse(manager.store.checkpoint_dir(job["id"]).exists())
+        with self.assertRaises(ConflictError):
+            manager.suspend(job["id"])
+        with self.assertRaises(ConflictError):
+            manager.resume(job["id"])
+
     def test_cancel_queued_and_running_jobs_with_cleanup(self):
         fake = FakeConverter(complete_event=threading.Event())
         manager = self.new_manager(fake)
@@ -225,6 +334,8 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(NotFoundError):
             manager.pause("job_missing")
         with self.assertRaises(NotFoundError):
+            manager.suspend("job_missing")
+        with self.assertRaises(NotFoundError):
             manager.resume("job_missing")
         with self.assertRaises(NotFoundError):
             manager.cancel("job_missing")
@@ -237,6 +348,12 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(ConflictError):
             manager.delete(job["id"])
         manager.cancel(job["id"])
+        queued = manager.submit(
+            {"input": str(self.mkv), "output": str(Path(self.config.output_dir) / "q.mkv")}
+        )
+        with self.assertRaises(ConflictError):
+            manager.suspend(queued["id"])
+        manager.cancel(queued["id"])
 
     def test_delete_terminal_job_removes_record_but_not_outputs(self):
         fake = FakeConverter(write_output=True)
@@ -307,6 +424,33 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(fake.calls[0]["job_id"], old_paused["id"])
         self.assertEqual(fake.calls[0]["previous_calls"], 1)
 
+    def test_startup_keeps_suspended_and_lets_queued_jobs_run(self):
+        store = JobStore(self.config)
+        old_suspended = store.create_job({"input": str(self.mkv)})
+        store.claim_queued(old_suspended["id"])
+        store.suspend_running(old_suspended["id"])
+        queued = store.create_job({"input": str(self.mkv)})
+        store.close()
+        for job_id in (old_suspended["id"], queued["id"]):
+            cdir = Path(self.config.state_dir) / "checkpoints" / job_id
+            cdir.mkdir(parents=True)
+            write_json_atomic(cdir / "manifest.json", {"calls": 1})
+        fake = FakeConverter()
+        manager = self.new_manager(fake)
+        manager.start()
+        wait_until(lambda: manager.get_job(queued["id"])["state"] == "completed")
+        self.assertEqual(manager.get_job(old_suspended["id"])["state"], "suspended")
+        self.assertTrue(
+            (manager.store.checkpoint_dir(old_suspended["id"]) / "manifest.json").exists()
+        )
+        manager.resume(old_suspended["id"])
+        wait_until(
+            lambda: manager.get_job(old_suspended["id"])["state"] == "completed"
+        )
+        self.assertEqual(fake.calls[0]["job_id"], queued["id"])
+        self.assertEqual(fake.calls[1]["job_id"], old_suspended["id"])
+        self.assertEqual(fake.calls[1]["previous_calls"], 1)
+
     def test_submit_rejects_existing_output_and_invalid_payload(self):
         fake = FakeConverter()
         manager = self.new_manager(fake)
@@ -320,8 +464,8 @@ class WorkerTests(unittest.TestCase):
             manager.submit({"input": "relative.mkv"})
         self.assertEqual(manager.list_jobs(), [])
 
-    def test_pause_and_cancel_racing_completion_keep_consistent_state(self):
-        for action in ("pause", "cancel"):
+    def test_pause_suspend_and_cancel_racing_completion_keep_consistent_state(self):
+        for action in ("pause", "suspend", "cancel"):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 config = make_config(root)
@@ -348,13 +492,15 @@ class WorkerTests(unittest.TestCase):
                     try:
                         if action == "cancel":
                             manager.cancel(job["id"])
+                        elif action == "suspend":
+                            manager.suspend(job["id"])
                         else:
                             manager.pause(job["id"])
                     except ConflictError:
                         pass
                     wait_until(
                         lambda: manager.get_job(job["id"])["state"]
-                        in ("completed", "cancelled", "paused")
+                        in ("completed", "cancelled", "paused", "suspended")
                     )
                 finally:
                     manager.close()

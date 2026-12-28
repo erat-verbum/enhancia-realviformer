@@ -19,7 +19,17 @@ from .config import DEFAULT_GRAIN_DIR, DEFAULT_WEIGHTS_PATH
 from .control import JobControl
 from .errors import ChunkAborted
 from .jobspec import JobOptions
-from .media import Layout, MediaInfo, build_layout, detect_geometry, needs_deinterlace, probe_json, probe_media
+from .media import (
+    Layout,
+    MediaInfo,
+    build_layout,
+    detect_geometry,
+    needs_deinterlace,
+    probe_json,
+    probe_media,
+    source_color_conversion,
+    source_color_tone_map,
+)
 from .progress import TimelineUI, format_duration
 from .utils import publish_file, remove_path, write_json_atomic
 from .writer import AV1Writer
@@ -451,6 +461,7 @@ def upscale_mkv(
 
         chunk_frames = _compute_chunk_frames(media, chunk_seconds)
         leadin_frames = max(0, int(lead_in_frames))
+        color_conversion = source_color_conversion(media)
         identity = {
             "input": str(input_path),
             "input_size": input_path.stat().st_size,
@@ -460,6 +471,8 @@ def upscale_mkv(
             "field_order": media.field_order,
             "deinterlace": deinterlace,
             "input_pixels": options.input_pixels,
+            "color_conversion": list(color_conversion) if color_conversion else None,
+            "color_tone_map": source_color_tone_map(media),
             "decode_native": layout.decode_native,
             "decode_crop": [
                 layout.decode_crop_x, layout.decode_crop_y,

@@ -8,20 +8,28 @@ It is an internal worker and **never modifies the source MKV**.
 
 ## Worker behavior
 
-- **One job at a time.** Jobs run strictly FIFO; new work waits as `queued`.
-- **Job states:** `queued`, `running`, `paused`, `completed`, `failed`, `cancelled`.
-- **Pause holds the slot.** Pause takes effect at the next completed work chunk (about 10 minutes).
-  Completed chunks are saved; on resume, at most the in-flight chunk is repeated.
+- **One job at a time.** Jobs run strictly FIFO; new work waits as `queued`. A `suspended` job
+  releases the single slot so queued work can run; it resumes only when explicitly requested. A
+  legacy `paused` job still holds the slot.
+- **Job states:** `queued`, `running`, `paused`, `suspended`, `completed`, `failed`, `cancelled`.
+- **Suspend releases the slot.** Suspend takes effect at the next completed work chunk (about 10
+  minutes), saves completed chunks, reports state `suspended`, and releases the worker slot, model,
+  GPU memory and RAM while keeping checkpoints and manifest. `POST /jobs/{id}/resume` resumes the
+  same job from its checkpoint and reacquires the slot; on resume at most the in-flight chunk is
+  repeated.
+- **Pause holds the slot.** Legacy `POST /jobs/{id}/pause` also takes effect at the next completed
+  work chunk and saves checkpoints, but reports `paused` and keeps the slot busy until resumed.
 - **Restart resumes work.** Job records, queue order and checkpoints live in `/state`. After a
-  restart, queued jobs stay queued, paused jobs stay paused, and an interrupted `running` job resumes
-  from its last completed chunk automatically. Finished records are kept until deleted.
+  restart, queued jobs stay queued, paused jobs stay paused, suspended jobs stay suspended, and an
+  interrupted `running` job resumes from its last completed chunk automatically. Finished records
+  are kept until deleted.
 - **Cancel cleans up.** Cancelling a `queued` job marks it `cancelled` immediately. Cancelling a
-  `running` or `paused` job stops promptly, removes temporary files, checkpoints and partial
-  outputs, then marks it `cancelled`.
+  `running`, `paused` or `suspended` job stops promptly, removes temporary files, checkpoints and
+  partial outputs, then marks it `cancelled`.
 - **Release memory when not running.** Inference and encoding processes run only while a job is
-  actively upscaling. On pause, completion, failure, cancellation or an empty queue they shut down
-  and per-job buffers are released, freeing GPU memory and RAM. Resume reloads the model lazily;
-  reload and compile time count as part of the resumed run.
+  actively upscaling. On pause, suspend, completion, failure, cancellation or an empty queue they
+  shut down and per-job buffers are released, freeing GPU memory and RAM. Resume reloads the model
+  lazily; reload and compile time count as part of the resumed run.
 - **Safe output.** Final files are written atomically and verified before publishing. A job never
   overwrites an existing file.
 
@@ -36,11 +44,13 @@ Python standard library already includes it.
 - **Chunk checkpoints:** Completed encoded chunks, resume manifest and inference state live under
   `/state/checkpoints/<job-id>/`; transient decode and encode files live under
   `/state/work/<job-id>/`. The manifest is replaced atomically after each completed chunk and
-  records the immutable job identity (source, output, mode, grain preset, pixel handling and
-  geometry). Completed chunks are reused on resume.
-- **Startup recovery:** The worker reads SQLite, keeps queued jobs queued and paused jobs paused,
-  resumes interrupted `running` jobs from their last completed chunk, discards any incomplete
-  in-flight chunk, and removes orphaned temporary work from terminal jobs.
+  records the immutable job identity (source, output, mode, grain preset, pixel handling, color
+  conversion/tone mapping and geometry). Completed chunks are reused on resume. Checkpoints from
+  releases before color conversion/tone mapping are rejected when explicit non-BT.709 conversion
+  is required, so drain affected in-flight jobs before upgrading.
+- **Startup recovery:** The worker reads SQLite, keeps queued jobs queued, paused jobs paused and
+  suspended jobs suspended, resumes interrupted `running` jobs from their last completed chunk,
+  discards any incomplete in-flight chunk, and removes orphaned temporary work from terminal jobs.
 - **Cleanup:** Completing, failing or cancelling a job removes its checkpoint and work files.
   `DELETE /jobs/{id}` also removes its database row; neither ever touches files in `/output`.
 - **Volume requirement:** `/state` must be a local persistent Docker volume (not a network
@@ -59,8 +69,9 @@ requires no authentication (internal network only).
 | `GET`    | `/jobs`                | List all job records.                                        |
 | `GET`    | `/jobs/{id}`           | Return one job record.                                       |
 | `POST`   | `/jobs/{id}/pause`     | Pause a `running` job; return its record once paused.        |
-| `POST`   | `/jobs/{id}/resume`    | Resume a `paused` job; return its record.                    |
-| `POST`   | `/jobs/{id}/cancel`    | Cancel a `queued`, `running` or `paused` job; return record. |
+| `POST`   | `/jobs/{id}/suspend`   | Suspend a `running` job and release the slot; return once suspended. |
+| `POST`   | `/jobs/{id}/resume`    | Resume a `paused` or `suspended` job; return its record.     |
+| `POST`   | `/jobs/{id}/cancel`    | Cancel a `queued`, `running`, `paused` or `suspended` job; return record. |
 | `DELETE` | `/jobs/{id}`           | Delete a finished/failed/cancelled record (not its outputs). |
 
 Unknown job IDs return `404`. Invalid transitions (for example pausing a completed job or deleting
@@ -91,9 +102,9 @@ Every endpoint that returns a job returns the same worker-agnostic shape:
 | ---------------------- | ----------------------------------------------------------------------------------- |
 | `id`                   | Opaque unique job identifier.                                                       |
 | `parameters`           | Exact submission JSON, persisted and returned unchanged so callers can recover the source MKV, destination and options. |
-| `state`                | One of the six states above.                                                        |
+| `state`                | One of the seven states above.                                                      |
 | `progress.percent`     | Overall completion, `0`–`100`. Never decreases; reaches `100` only on `completed`.  |
-| `progress.eta_seconds` | Whole seconds remaining while running, or `null` when unknown (queued, paused, done). |
+| `progress.eta_seconds` | Whole seconds remaining while running, or `null` when unknown (queued, paused, suspended, done). |
 | `error`                | `null`, or a human-readable message when `state` is `failed`.                       |
 | `created_at` / `started_at` / `finished_at` | RFC 3339 UTC timestamps; `null` if not reached.        |
 
@@ -153,6 +164,13 @@ progress and exits non-zero on failure.
   SAR resample occurs. `square` pre-normalizes to square-pixel display pixels before the model.
 - **Deinterlacing.** Interlaced sources are deinterlaced automatically before model input;
   progressive sources are left untouched.
+- **Color conversion.** Source video is decoded using its declared matrix/range. When the source
+  also explicitly declares non-BT.709 color primaries/transfer (for example PAL `bt470bg` or NTSC
+  `smpte170m`), decoded RGB is converted to BT.709 primaries/transfer before model input so the
+  fixed BT.709 output tags match the pixels. HDR PQ/HLG sources (`smpte2084`, `arib-std-b67`) are
+  linearized and tone-mapped (Hable) to SDR BT.709 first instead of clipping. Sources with
+  missing/unknown or zscale-unsupported primaries/transfer keep the previous behavior;
+  BT.709-tagged sources are left unchanged.
 - **Raw model only.** No pre-cleaning, deblocking, denoising or alternate upscalers. Runtime
   optimizations preserve raw RealViformer behavior.
 - **Fixed AV1 encoding.** Output is one AV1 10-bit `yuv420p10le` video stream, BT.709 limited-range,
@@ -173,9 +191,10 @@ progress and exits non-zero on failure.
 - **Default code tests.** Run on every pull request and push without a GPU. They are deterministic,
   offline after dependencies are installed, use temporary state/output directories, and cover:
   - geometry and layout: SAR, active-picture crop, static bars, native vs square pixels, reflect
-    padding, mode scales and interlace detection;
-  - options and worker lifecycle: payload validation and status codes, FIFO order, pause/resume/
-    cancel/delete, SQLite persistence, startup recovery and atomic never-overwrite output;
+    padding, mode scales, interlace detection and BT.709 color-conversion decisions;
+  - options and worker lifecycle: payload validation and status codes, FIFO order, suspend/resume
+    and its slot release, pause/cancel/delete, SQLite persistence, startup recovery and atomic
+    never-overwrite output;
   - chunk resume: completed chunks reused, in-flight work repeated, manifest mismatches rejected
     and stale grain tables removed;
   - grain presets: loading, case-insensitive selection, `Classic35` default and `None` disabling;
@@ -183,14 +202,16 @@ progress and exits non-zero on failure.
   They may use generated tiny MKVs and stubbed model execution, but must not require real inference
   or the release-asset clip corpus.
 - **Media regression tests.** Run real end-to-end CLI/worker jobs with RealViformer weights on short
-  representative clips on a GPU-enabled machine before release (locally or on an optional
-  self-hosted runner; standard GitHub-hosted runners have no GPU). They must cover:
+  representative clips on a GPU-enabled machine before release (locally; standard GitHub-hosted
+  runners have no GPU). They must cover:
   - anamorphic `native` and `square` input pixels, letterboxed/pillarboxed active picture,
     progressive and interlaced sources, and all three modes (`4x`, `4x-2x`, `4x-3x`);
   - default film grain (`Classic35`) and `grain_preset: None`, including grain continuity across a
     chunk boundary;
-  - pause/resume and interruption, verifying completed chunks are reused;
+  - suspend/resume, pause/resume and interruption, verifying completed chunks are reused and a
+    suspended job releases the slot;
   - stream and metadata preservation with multiple audio tracks, DVD subtitles, chapters and tags;
+  - explicit non-BT.709 source color conversion to BT.709;
   - exact checks on codec, pixel format, colour tags, dimensions, frame count, frame rate, stream
     list and grain headers, plus decoded-frame quality against pinned reference metrics with fixed
     tolerances rather than fragile bit-exact container hashes.
@@ -198,8 +219,9 @@ progress and exits non-zero on failure.
   a GPU-enabled machine against the release commit before publishing a versioned release.
 - **Fixtures.** Tiny smoke fixtures may live in the repository or be generated by tests. Larger video
   clips are stored as assets on pinned GitHub releases (under the 2 GiB per-file limit), with URLs
-  and checksums recorded in the repository. CI fetches only the fixtures it needs, verifies
-  checksums and may cache them; Actions artifacts are never the source of truth.
+  and checksums recorded in the repository. The default CI suite validates the fixture manifest and
+  fetch helper offline without downloading assets; GPU media runs fetch and verify the pinned assets
+  locally. Actions artifacts are never the source of truth.
 
 ## Container and resources
 
@@ -246,12 +268,13 @@ GitHub Actions runs CI and publishes release images to GitHub Container Registry
 - **Continuous integration.** Every pull request and push runs the default code tests and builds
   the Docker image without pushing it. Media regression tests are a pre-release local/manual check
   on a GPU-enabled machine. A failed default test or build blocks release.
-- **Release pipeline.** Publishing a versioned GitHub release (tag beginning with `v`, e.g.
-  `v1.2.3`) triggers a workflow that reruns the default code tests, builds the image from the
-  released commit, and pushes it to `ghcr.io/<owner>/enhancia-realviformer` with the release tag
-  (`v1.2.3`), the bare semver version (`1.2.3`), and `latest` for stable releases. Asset-only
-  release tags (`weights-v1`, `fixtures-v1`) do not trigger image publishing. It uses the
-  workflow's built-in `GITHUB_TOKEN` with `packages: write`; no personal access token is stored.
+- **Release pipeline.** Publishing a semver GitHub release (tag beginning with `v`, e.g. `v1.2.3`)
+  triggers a workflow that verifies the tag matches `enhancia_realviformer.__version__`, reruns
+  the default code tests, builds the image from the released commit, and pushes it to
+  `ghcr.io/<owner>/enhancia-realviformer` with the release tag (`v1.2.3`), the bare semver version
+  (`1.2.3`), and `latest` for stable releases. Non-semver release tags (`weights-v1`,
+  `fixtures-v1`) do not trigger image publishing. It uses the workflow's built-in `GITHUB_TOKEN`
+  with `packages: write`; no personal access token is stored.
 - **Platform and runner.** Images are `linux/amd64` for NVIDIA GPUs. Building needs no GPU, but the
   runner needs enough disk for the CUDA base image, baked weights and image layers; use a larger
   GitHub runner or self-hosted builder if the standard runner is too small.
@@ -259,7 +282,8 @@ GitHub Actions runs CI and publishes release images to GitHub Container Registry
 
 ## Non-goals
 
-- Parallel job execution; a paused job holds the single worker slot.
+- Parallel job execution; the single worker slot is shared by queued/running jobs (suspended jobs
+  do not hold it).
 - CPU-only execution or alternate upscalers/models.
 - Upload/download of media through HTTP; files move through mounted volumes.
 - Editing or transcoding source video/audio/subtitle content.

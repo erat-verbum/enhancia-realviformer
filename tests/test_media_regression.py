@@ -24,7 +24,7 @@ from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
-from enhancia_realviformer import checkpoints, grain, pipeline
+from enhancia_realviformer import checkpoints, frames, grain, pipeline
 from enhancia_realviformer.config import Config
 from enhancia_realviformer.control import JobControl
 from enhancia_realviformer.grain import parse_grain_preset
@@ -93,6 +93,28 @@ def _ssim(a, b, window: int = 11) -> float:
         / ((mu_a * mu_a + mu_b * mu_b + c1) * (sig_a + sig_b + c2))
     )
     return float(score.mean())
+
+
+def _http_json(base: str, method: str, path: str, payload=None, timeout: float = 300):
+    import urllib.error
+    import urllib.request
+
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(
+        base + path, data=data, method=method, headers=headers
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            return resp.status, json.loads(body) if body else None
+    except urllib.error.HTTPError as exc:
+        body = exc.read()
+        exc.close()
+        return exc.code, json.loads(body) if body else None
 
 
 class QualityMetricTests(unittest.TestCase):
@@ -578,6 +600,129 @@ class MediaRegressionTests(unittest.TestCase):
             self.assertLess(frame[:, 860:].mean(), 5.0)
             self.assertGreater(frame[:, 160:800].mean(), 10.0)
 
+    def test_explicit_non_bt709_color_conversion(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            source = tmp_path / "tagged.mkv"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error", "-nostdin",
+                    "-f", "lavfi", "-i",
+                    "testsrc2=size=320x180:rate=25:duration=0.4",
+                    "-frames:v", "8", "-an",
+                    "-vf", "setsar=1,setparams=color_primaries=bt470bg:"
+                    "color_trc=bt470bg:colorspace=bt470bg:range=tv",
+                    "-c:v", "mpeg2video", "-q:v", "4", "-pix_fmt", "yuv420p",
+                    str(source),
+                ],
+                check=True,
+            )
+            media = probe_media(source)
+            self.assertEqual(media.color_transfer, "bt470bg")
+            self.assertEqual(media.color_primaries, "bt470bg")
+            geom = detect_geometry(source, media)
+            layout = build_layout("4x-3x", geom, media, "native")
+            work = tmp_path / "work"
+            work.mkdir()
+            chunks = frames.ffmpeg_frame_chunks(
+                source, media, geom, layout, work, chunk_frames=1, max_frames=1
+            )
+            batch = next(chunks)
+            chunks.close()
+            got = batch[0, 0].permute(1, 2, 0).float().mean((0, 1)).numpy()
+
+            def reference(vf: str):
+                raw = subprocess.check_output([
+                    "ffmpeg", "-v", "error", "-nostdin", "-i", str(source),
+                    "-frames:v", "1", "-vf", vf, "-f", "rawvideo",
+                    "-pix_fmt", "rgb24", "-",
+                ])
+                return np.frombuffer(raw, dtype=np.uint8).reshape(
+                    180, 320, 3
+                ).astype(np.float32).mean((0, 1))
+
+            converted = reference(
+                "zscale=matrixin=470bg:rangein=limited:"
+                "primariesin=bt470bg:transferin=bt470bg:"
+                "matrix=gbr:range=full:primaries=bt709:transfer=bt709,"
+                "format=gbrp,format=rgb24"
+            )
+            unconverted = reference("format=rgb24")
+            self.assertGreater(float(np.abs(converted - unconverted).max()), 5.0)
+            self.assertLess(float(np.abs(got - converted).max()), 2.5)
+
+    def test_explicit_hdr_tone_mapping(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            for transfer in ("smpte2084", "arib-std-b67"):
+                with self.subTest(transfer=transfer):
+                    source = tmp_path / f"hdr_{transfer}.mkv"
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-v", "error", "-nostdin",
+                            "-f", "lavfi", "-i",
+                            "testsrc2=size=320x180:rate=25:duration=0.4",
+                            "-frames:v", "8", "-an",
+                            "-vf", "setsar=1,setparams=color_primaries=bt2020:"
+                            f"color_trc={transfer}:colorspace=bt2020nc:range=tv",
+                            "-c:v", "mpeg2video", "-q:v", "4",
+                            "-pix_fmt", "yuv420p",
+                            str(source),
+                        ],
+                        check=True,
+                    )
+                    media = probe_media(source)
+                    self.assertEqual(media.color_transfer, transfer)
+                    self.assertEqual(media.color_primaries, "bt2020")
+                    geom = detect_geometry(source, media)
+                    layout = build_layout("4x-3x", geom, media, "native")
+                    work = tmp_path / f"work_{transfer}"
+                    work.mkdir()
+                    chunks = frames.ffmpeg_frame_chunks(
+                        source, media, geom, layout, work,
+                        chunk_frames=1, max_frames=1,
+                    )
+                    batch = next(chunks)
+                    chunks.close()
+                    got = batch[0, 0].permute(1, 2, 0).float().mean((0, 1)).numpy()
+
+                    def reference(vf: str):
+                        raw = subprocess.check_output([
+                            "ffmpeg", "-v", "error", "-nostdin",
+                            "-i", str(source), "-frames:v", "1", "-vf", vf,
+                            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                        ])
+                        return np.frombuffer(raw, dtype=np.uint8).reshape(
+                            180, 320, 3
+                        ).astype(np.float32).mean((0, 1))
+
+                    tonemapped = reference(
+                        "format=gbrpf32le,"
+                        "zscale=matrixin=gbr:rangein=full:primariesin=bt2020:"
+                        f"transferin={transfer}:matrix=gbr:range=full:"
+                        "primaries=bt709:transfer=linear:npl=100,"
+                        "tonemap=tonemap=hable:desat=0,"
+                        "zscale=matrixin=gbr:rangein=full:primariesin=bt709:"
+                        "transferin=linear:matrix=gbr:range=full:"
+                        "primaries=bt709:transfer=bt709,format=rgb24"
+                    )
+                    legacy = reference(
+                        "format=gbrp,"
+                        "zscale=matrixin=gbr:rangein=full:primariesin=bt2020:"
+                        f"transferin={transfer}:matrix=gbr:range=full:"
+                        "primaries=bt709:transfer=bt709,format=rgb24"
+                    )
+                    self.assertLess(
+                        float(np.abs(got - tonemapped).max()), 2.5
+                    )
+                    self.assertGreater(
+                        float(np.abs(got - legacy).max()), 5.0
+                    )
+
     def test_metadata_preservation_attachments_chapters_forced_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -719,31 +864,9 @@ class MediaRegressionTests(unittest.TestCase):
             self.assertGreaterEqual(ssim, 0.98)
 
     def test_worker_api_pause_resume_and_cancel_real_inference(self):
-        import json as json_mod
-        import urllib.error
-        import urllib.request
-
         from enhancia_realviformer.api import make_server
         from enhancia_realviformer.config import ensure_runtime_dirs
         from enhancia_realviformer.jobs import JobManager
-
-        def request(base, method, path, payload=None, timeout=300):
-            data = None
-            headers = {}
-            if payload is not None:
-                data = json_mod.dumps(payload).encode()
-                headers["Content-Type"] = "application/json"
-            req = urllib.request.Request(
-                base + path, data=data, method=method, headers=headers
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    body = resp.read()
-                    return resp.status, json_mod.loads(body) if body else None
-            except urllib.error.HTTPError as exc:
-                body = exc.read()
-                exc.close()
-                return exc.code, json_mod.loads(body) if body else None
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -777,7 +900,7 @@ class MediaRegressionTests(unittest.TestCase):
                         "input_pixels": "native",
                     },
                 }
-                status, created = request(base, "POST", "/jobs", payload)
+                status, created = _http_json(base, "POST", "/jobs", payload)
                 self.assertEqual(status, 201)
                 job_id = created["id"]
                 manifest_path = (
@@ -786,17 +909,17 @@ class MediaRegressionTests(unittest.TestCase):
                 deadline = time.monotonic() + 120.0
                 while True:
                     self.assertLess(time.monotonic(), deadline, "job did not start")
-                    status, job = request(base, "GET", f"/jobs/{job_id}", timeout=30)
+                    status, job = _http_json(base, "GET", f"/jobs/{job_id}", timeout=30)
                     self.assertEqual(status, 200)
                     if job["state"] == "running" and manifest_path.is_file():
                         try:
-                            data = json_mod.loads(manifest_path.read_text())
-                        except json_mod.JSONDecodeError:
+                            data = json.loads(manifest_path.read_text())
+                        except json.JSONDecodeError:
                             data = {}
                         if data.get("chunks"):
                             break
                     time.sleep(0.02)
-                status, paused = request(
+                status, paused = _http_json(
                     base, "POST", f"/jobs/{job_id}/pause", timeout=120
                 )
                 self.assertEqual(status, 200)
@@ -807,7 +930,7 @@ class MediaRegressionTests(unittest.TestCase):
                 output = config.output_dir / "pause - Upscaled.mkv"
                 self.assertFalse(output.exists())
 
-                status, resumed = request(
+                status, resumed = _http_json(
                     base, "POST", f"/jobs/{job_id}/resume", timeout=30
                 )
                 self.assertEqual(status, 200)
@@ -815,7 +938,7 @@ class MediaRegressionTests(unittest.TestCase):
                 deadline = time.monotonic() + 300.0
                 while True:
                     self.assertLess(time.monotonic(), deadline, "job did not finish")
-                    status, job = request(base, "GET", f"/jobs/{job_id}", timeout=30)
+                    status, job = _http_json(base, "GET", f"/jobs/{job_id}", timeout=30)
                     if job["state"] in ("completed", "failed", "cancelled"):
                         break
                     time.sleep(0.1)
@@ -836,7 +959,9 @@ class MediaRegressionTests(unittest.TestCase):
                 cancel_payload = dict(
                     payload, output=str(config.output_dir / "cancel.mkv")
                 )
-                status, cancelling = request(base, "POST", "/jobs", cancel_payload)
+                status, cancelling = _http_json(
+                    base, "POST", "/jobs", cancel_payload
+                )
                 self.assertEqual(status, 201)
                 cancel_id = cancelling["id"]
                 cancel_output = config.output_dir / "cancel.mkv"
@@ -846,16 +971,18 @@ class MediaRegressionTests(unittest.TestCase):
                 deadline = time.monotonic() + 120.0
                 while True:
                     self.assertLess(time.monotonic(), deadline, "cancel job did not start")
-                    status, job = request(base, "GET", f"/jobs/{cancel_id}", timeout=30)
+                    status, job = _http_json(
+                        base, "GET", f"/jobs/{cancel_id}", timeout=30
+                    )
                     if job["state"] == "running" and cancel_manifest.is_file():
                         try:
-                            data = json_mod.loads(cancel_manifest.read_text())
-                        except json_mod.JSONDecodeError:
+                            data = json.loads(cancel_manifest.read_text())
+                        except json.JSONDecodeError:
                             data = {}
                         if data.get("chunks"):
                             break
                     time.sleep(0.02)
-                status, cancelled = request(
+                status, cancelled = _http_json(
                     base, "POST", f"/jobs/{cancel_id}/cancel", timeout=30
                 )
                 self.assertEqual(status, 200)
@@ -865,6 +992,145 @@ class MediaRegressionTests(unittest.TestCase):
                     (config.state_dir / "checkpoints" / cancel_id).exists()
                 )
                 self.assertFalse((config.state_dir / "work" / cancel_id).exists())
+            finally:
+                manager.shutdown()
+                manager.close()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    def test_worker_api_suspend_releases_slot_and_resumes_real_inference(self):
+        from enhancia_realviformer.api import make_server
+        from enhancia_realviformer.config import ensure_runtime_dirs
+        from enhancia_realviformer.jobs import JobManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            config = dataclasses.replace(
+                self._config(0.1),
+                input_dir=tmp_path / "input",
+                output_dir=tmp_path / "output",
+                state_dir=tmp_path / "state",
+            )
+            config.input_dir.mkdir(parents=True)
+            ensure_runtime_dirs(config)
+            source = self._make_short_source(
+                config.input_dir / "suspend.mkv", frames=64
+            )
+            manager = JobManager(config)
+            server = make_server("127.0.0.1", 0, manager)
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+            )
+            manager.start()
+            thread.start()
+            try:
+                payload = {
+                    "input": str(source),
+                    "options": {
+                        "mode": "4x-3x",
+                        "grain_preset": None,
+                        "input_pixels": "native",
+                    },
+                }
+                status, created = _http_json(base, "POST", "/jobs", payload)
+                self.assertEqual(status, 201)
+                job_id = created["id"]
+                checkpoint_dir = config.state_dir / "checkpoints" / job_id
+                manifest_path = checkpoint_dir / "manifest.json"
+                deadline = time.monotonic() + 120.0
+                while True:
+                    self.assertLess(time.monotonic(), deadline, "job did not start")
+                    status, job = _http_json(base, "GET", f"/jobs/{job_id}", timeout=30)
+                    self.assertEqual(status, 200)
+                    if job["state"] == "running" and manifest_path.is_file():
+                        try:
+                            data = json.loads(manifest_path.read_text())
+                        except json.JSONDecodeError:
+                            data = {}
+                        if data.get("chunks"):
+                            break
+                    time.sleep(0.02)
+                before = json.loads(manifest_path.read_text())
+                hashes = {
+                    entry["file"]: _sha256(checkpoint_dir / entry["file"])
+                    for entry in before["chunks"]
+                }
+                self.assertTrue(hashes)
+                status, suspended = _http_json(
+                    base, "POST", f"/jobs/{job_id}/suspend", timeout=120
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(suspended["state"], "suspended")
+                self.assertLess(suspended["progress"]["percent"], 100)
+                output = config.output_dir / "suspend - Upscaled.mkv"
+                self.assertFalse(output.exists())
+                self.assertFalse((config.state_dir / "work" / job_id).exists())
+                for name, digest in hashes.items():
+                    self.assertEqual(_sha256(checkpoint_dir / name), digest)
+
+                # A second job can run while the first is suspended.
+                second_payload = dict(
+                    payload, output=str(config.output_dir / "second.mkv")
+                )
+                status, second = _http_json(base, "POST", "/jobs", second_payload)
+                self.assertEqual(status, 201)
+                second_id = second["id"]
+                deadline = time.monotonic() + 300.0
+                while True:
+                    self.assertLess(time.monotonic(), deadline, "second job did not finish")
+                    status, job = _http_json(
+                        base, "GET", f"/jobs/{second_id}", timeout=30
+                    )
+                    if job["state"] in ("completed", "failed", "cancelled"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(job["state"], "completed", job.get("error"))
+                self.assertTrue((config.output_dir / "second.mkv").is_file())
+                self.assertEqual(
+                    manager.get_job(job_id)["state"], "suspended"
+                )
+                self.assertTrue(manifest_path.is_file())
+
+                status, resumed = _http_json(
+                    base, "POST", f"/jobs/{job_id}/resume", timeout=30
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(resumed["state"], "running")
+                reused_checked = False
+                deadline = time.monotonic() + 300.0
+                while True:
+                    self.assertLess(time.monotonic(), deadline, "job did not finish")
+                    status, job = _http_json(base, "GET", f"/jobs/{job_id}", timeout=30)
+                    if job["state"] == "running" and manifest_path.is_file():
+                        current = json.loads(manifest_path.read_text())
+                        for name, digest in hashes.items():
+                            self.assertEqual(_sha256(checkpoint_dir / name), digest)
+                        self.assertTrue(
+                            all(
+                                any(c["file"] == name for c in current["chunks"])
+                                for name in hashes
+                            )
+                        )
+                        reused_checked = True
+                    if job["state"] in ("completed", "failed", "cancelled"):
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(reused_checked)
+                self.assertEqual(job["state"], "completed", job.get("error"))
+                self.assertTrue(output.is_file())
+                self.assertFalse(checkpoint_dir.exists())
+                self._check_output(
+                    source,
+                    output,
+                    self._generated_case(source, grain_preset=None, frames=64),
+                    checkpoint_dir,
+                    config.grain_dir,
+                    expect_checkpoints=False,
+                )
             finally:
                 manager.shutdown()
                 manager.close()

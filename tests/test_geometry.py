@@ -13,6 +13,7 @@ from enhancia_realviformer.media import (
     map_display_span_to_storage,
     needs_deinterlace,
     parse_fraction,
+    source_color_tone_map,
 )
 from tests.support import make_media
 
@@ -175,6 +176,10 @@ class GeometryTests(unittest.TestCase):
             "r_frame_rate": "30000/1001",
             "start_time": "0.084000",
             "nb_read_packets": "240",
+            "color_range": "tv",
+            "color_space": "smpte170m",
+            "color_transfer": "smpte170m",
+            "color_primaries": "smpte170m",
             "tags": {"DURATION": "00:00:10.010000000"},
         }
         data = {
@@ -187,6 +192,9 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(probed.fps, Fraction(24000, 1001))
         self.assertAlmostEqual(probed.video_duration, 10.01)
         self.assertEqual((probed.disp_width, probed.disp_height), (854, 480))
+        self.assertEqual(probed.color_space, "smpte170m")
+        self.assertEqual(probed.color_transfer, "smpte170m")
+        self.assertEqual(probed.color_primaries, "smpte170m")
 
     @staticmethod
     def _dummy_path():
@@ -233,6 +241,95 @@ class GeometryTests(unittest.TestCase):
         vf2 = decode_filter(progressive, geom, square)
         self.assertNotIn("bwdif", vf2)
         self.assertIn("scale=1024:576:flags=bicubic,format=rgb24,crop=1024:448:0:64", vf2)
+
+    def test_decode_filter_converts_explicit_non_bt709_color_to_bt709(self):
+        geom = geometry_from_luma([], [], 1024, 576)
+        tagged = make_media(
+            color_space="bt470bg",
+            color_transfer="bt470bg",
+            color_primaries="bt470bg",
+        )
+        native = build_layout("4x-3x", geom, tagged, "native")
+        vf = decode_filter(tagged, geom, native)
+        self.assertTrue(vf.endswith(
+            "crop=720:576:0:0,format=gbrp,"
+            "zscale=matrixin=gbr:rangein=full:"
+            "primariesin=bt470bg:transferin=bt470bg:"
+            "matrix=gbr:range=full:primaries=bt709:transfer=bt709,"
+            "format=rgb24"
+        ))
+        square = build_layout("4x-3x", geom, tagged, "square")
+        vf_square = decode_filter(tagged, geom, square)
+        self.assertTrue(vf_square.endswith(
+            "scale=1024:576:flags=bicubic,format=rgb24,"
+            "crop=1024:576:0:0,format=gbrp,"
+            "zscale=matrixin=gbr:rangein=full:"
+            "primariesin=bt470bg:transferin=bt470bg:"
+            "matrix=gbr:range=full:primaries=bt709:transfer=bt709,"
+            "format=rgb24"
+        ))
+
+        ntsc = make_media(
+            color_transfer="smpte170m",
+            color_primaries="smpte170m",
+        )
+        vf_ntsc = decode_filter(ntsc, geom, build_layout("4x-3x", geom, ntsc, "native"))
+        self.assertIn(
+            "primariesin=smpte170m:transferin=smpte170m:"
+            "matrix=gbr:range=full:primaries=bt709:transfer=bt709",
+            vf_ntsc,
+        )
+
+    def test_decode_filter_tone_maps_hdr_to_sdr_bt709(self):
+        geom = geometry_from_luma([], [], 1024, 576)
+        for transfer in ("smpte2084", "arib-std-b67"):
+            with self.subTest(transfer=transfer):
+                hdr = make_media(
+                    color_space="bt2020nc",
+                    color_transfer=transfer,
+                    color_primaries="bt2020",
+                )
+                self.assertEqual(source_color_tone_map(hdr), "hable")
+                layout = build_layout("4x-3x", geom, hdr, "native")
+                vf = decode_filter(hdr, geom, layout)
+                self.assertTrue(vf.endswith(
+                    "crop=720:576:0:0,format=gbrpf32le,"
+                    "zscale=matrixin=gbr:rangein=full:"
+                    "primariesin=bt2020:"
+                    f"transferin={transfer}:"
+                    "matrix=gbr:range=full:primaries=bt709:"
+                    "transfer=linear:npl=100,"
+                    "tonemap=tonemap=hable:desat=0,"
+                    "zscale=matrixin=gbr:rangein=full:"
+                    "primariesin=bt709:transferin=linear:"
+                    "matrix=gbr:range=full:primaries=bt709:transfer=bt709,"
+                    "format=rgb24"
+                ))
+        sdr = make_media()
+        self.assertIsNone(source_color_tone_map(sdr))
+        tagged = make_media(
+            color_transfer="bt470bg", color_primaries="bt470bg"
+        )
+        self.assertIsNone(source_color_tone_map(tagged))
+
+    def test_decode_filter_leaves_bt709_and_unknown_color_tags_unchanged(self):
+        geom = geometry_from_luma([], [], 1024, 576)
+        cases = [
+            {"color_transfer": "bt709", "color_primaries": "bt709"},
+            {"color_transfer": "unknown", "color_primaries": "bt470bg"},
+            {"color_transfer": "bt470bg", "color_primaries": ""},
+            {"color_transfer": "", "color_primaries": "unknown"},
+            {"color_transfer": "smpte428", "color_primaries": "smpte428"},
+            {"color_transfer": "bt1361e", "color_primaries": "bt709"},
+            {"color_transfer": "bt470bg", "color_primaries": "reserved"},
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                media = make_media(**overrides)
+                layout = build_layout("4x-3x", geom, media, "native")
+                vf = decode_filter(media, geom, layout)
+                self.assertNotIn("zscale", vf)
+                self.assertNotIn("gbrp", vf)
 
 
 if __name__ == "__main__":

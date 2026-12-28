@@ -276,7 +276,7 @@ class CliTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 cli.main(["--url", "http://e", "submit", str(self.mkv)])
             self.assertEqual(calls[-1][3], {"input": str(self.mkv)})
-            for cmd in ("list", "status", "pause", "resume", "cancel"):
+            for cmd in ("list", "status", "pause", "suspend", "resume", "cancel"):
                 argv = ["--url", "http://e", cmd]
                 if cmd != "list":
                     argv.append("job_1")

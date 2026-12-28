@@ -60,6 +60,8 @@ def make_media(**overrides) -> MediaInfo:
         "field_order": "progressive",
         "color_range": "tv",
         "color_space": "bt709",
+        "color_transfer": "bt709",
+        "color_primaries": "bt709",
         "video_index": 0,
         "streams": [],
         "format_tags": {},

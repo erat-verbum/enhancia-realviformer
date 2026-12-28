@@ -12,8 +12,25 @@ env:
   WEIGHTS_SHA256: 25d49a0128b1ecf218d8717b8a4041748b7fde25d8defb4ce82e53f120de9804
 
 jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version_tag: ${{ steps.tag.outputs.version_tag }}
+    steps:
+      - name: Validate semver release tag
+        id: tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "version_tag=$TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping non-semver release tag: $TAG"
+          fi
+
   test:
-    if: startsWith(github.event.release.tag_name, 'v')
+    needs: meta
+    if: needs.meta.outputs.version_tag != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,12 +41,26 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: python -m pip install -r requirements-test.txt
+      - name: Verify package version matches release tag
+        env:
+          TAG: ${{ needs.meta.outputs.version_tag }}
+        run: |
+          python - <<'PY'
+          import os
+          from enhancia_realviformer import __version__
+
+          tag = os.environ["TAG"]
+          if tag != f"v{__version__}":
+              raise SystemExit(
+                  f"release tag {tag} does not match package version {__version__}"
+              )
+          PY
       - name: Run default code tests
         run: python -m unittest discover -s tests -t . -v
 
   publish:
-    if: startsWith(github.event.release.tag_name, 'v')
-    needs: test
+    needs: [meta, test]
+    if: needs.meta.outputs.version_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write

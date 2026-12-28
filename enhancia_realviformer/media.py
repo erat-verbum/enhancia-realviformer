@@ -45,6 +45,8 @@ class MediaInfo:
     field_order: str
     color_range: str
     color_space: str
+    color_transfer: str
+    color_primaries: str
     video_index: int
     streams: list[dict]
     format_tags: dict
@@ -92,6 +94,41 @@ class Layout:
 def needs_deinterlace(media: MediaInfo) -> bool:
     order = media.field_order.strip().lower()
     return order in {"tt", "bb", "tb", "bt"} or "interlac" in order
+
+
+_UNKNOWN_COLOR_TAGS = {"", "unknown", "unspecified", "reserved"}
+_ZSCALE_PRIMARIES = frozenset({
+    "bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film",
+    "bt2020", "smpte428", "smpte431", "smpte432", "jedec-p22", "ebu3213",
+})
+_ZSCALE_TRANSFERS = frozenset({
+    "bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear",
+    "log100", "log316", "iec61966-2-4", "iec61966-2-1", "bt2020-10",
+    "bt2020-12", "smpte2084", "arib-std-b67",
+})
+_HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67"})
+_TONE_MAP_ALGORITHM = "hable"
+
+
+def source_color_conversion(media: MediaInfo) -> tuple[str, str] | None:
+    """Return explicit (primaries, transfer) zscale can convert to BT.709."""
+    primaries = media.color_primaries.strip().lower()
+    transfer = media.color_transfer.strip().lower()
+    if primaries in _UNKNOWN_COLOR_TAGS or transfer in _UNKNOWN_COLOR_TAGS:
+        return None
+    if primaries not in _ZSCALE_PRIMARIES or transfer not in _ZSCALE_TRANSFERS:
+        return None
+    if primaries == "bt709" and transfer == "bt709":
+        return None
+    return primaries, transfer
+
+
+def source_color_tone_map(media: MediaInfo) -> str | None:
+    """Return the HDR-to-SDR tone-mapping algorithm, if conversion needs it."""
+    conversion = source_color_conversion(media)
+    if conversion is None or conversion[1] not in _HDR_TRANSFERS:
+        return None
+    return _TONE_MAP_ALGORITHM
 
 
 def parse_fraction(value: str | None) -> Fraction | None:
@@ -246,6 +283,8 @@ def probe_media(path: Path) -> MediaInfo:
         field_order=str(v.get("field_order", "")),
         color_range=str(v.get("color_range", "")),
         color_space=str(v.get("color_space", "")),
+        color_transfer=str(v.get("color_transfer", "") or ""),
+        color_primaries=str(v.get("color_primaries", "") or ""),
         video_index=int(v.get("index", 0)),
         streams=streams,
         format_tags=dict(data.get("format", {}).get("tags", {})),
@@ -490,4 +529,31 @@ def decode_filter(
         filters.append(
             f"crop={geom.crop_w}:{geom.crop_h}:{geom.crop_x}:{geom.crop_y}"
         )
+    conversion = source_color_conversion(media)
+    if conversion is not None:
+        primaries, transfer = conversion
+        if transfer in _HDR_TRANSFERS:
+            filters.append("format=gbrpf32le")
+            filters.append(
+                "zscale=matrixin=gbr:rangein=full:"
+                f"primariesin={primaries}:transferin={transfer}:"
+                "matrix=gbr:range=full:primaries=bt709:"
+                "transfer=linear:npl=100"
+            )
+            filters.append(
+                f"tonemap=tonemap={_TONE_MAP_ALGORITHM}:desat=0"
+            )
+            filters.append(
+                "zscale=matrixin=gbr:rangein=full:"
+                "primariesin=bt709:transferin=linear:"
+                "matrix=gbr:range=full:primaries=bt709:transfer=bt709"
+            )
+        else:
+            filters.append("format=gbrp")
+            filters.append(
+                "zscale=matrixin=gbr:rangein=full:"
+                f"primariesin={primaries}:transferin={transfer}:"
+                "matrix=gbr:range=full:primaries=bt709:transfer=bt709"
+            )
+        filters.append("format=rgb24")
     return ",".join(filters)

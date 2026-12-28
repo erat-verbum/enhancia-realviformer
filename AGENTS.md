@@ -17,22 +17,26 @@ product contract. This file explains the repository structure and how to change 
     `/state/checkpoints/<job-id>/`; transient decode/encode files and grain tables live under
     `/state/work/<job-id>/`.
   - The manifest is replaced atomically after each completed chunk and records the immutable
-    job identity (source, output, mode, grain preset, pixel handling and geometry). A mismatch
-    must be rejected; corrupt/missing tail chunks are discarded and recomputed.
-  - Completed/failed/cancelled jobs clean up work/checkpoint files; paused and
+    job identity (source, output, mode, grain preset, pixel handling, color conversion/tone
+    mapping and geometry). A mismatch must be rejected; corrupt/missing tail chunks are discarded
+    and recomputed.
+  - Completed/failed/cancelled jobs clean up work/checkpoint files; paused, suspended and
     interrupted-running jobs keep checkpoint state for resume (transient
     `/state/work/<job-id>/` files are discarded and rebuilt on resume).
     `DELETE /jobs/{id}` deletes the record and state files, never `/output` files.
 - **Job behavior rules.**
   - Exactly one job runs at a time, FIFO.
-  - A paused job holds the single slot; queued jobs wait.
-  - Pause takes effect at the next completed work chunk. Cancel and shutdown abort the in-flight
-    chunk promptly, remove partial chunk/output files and terminate encoder/decoder subprocesses;
-    previously completed chunks are kept for resume (cancel then removes all state via the worker).
-  - On pause, completion, failure, cancellation, shutdown or idle queue, release the model,
+  - A suspended job releases the single slot so queued work can run; resume starts that same job
+    from its checkpoints. A legacy paused job still holds the single slot; queued jobs wait.
+  - Suspend and pause take effect at the next completed work chunk. Cancel and shutdown abort the
+    in-flight chunk promptly, remove partial chunk/output files and terminate encoder/decoder
+    subprocesses; previously completed chunks are kept for resume (cancel then removes all state
+    via the worker). Cancel also works on a suspended job and removes its state.
+  - On suspend, pause, completion, failure, cancellation, shutdown or idle queue, release the model,
     compiled/CUDA-graph buffers and GPU memory, and shut down all encoder/decoder processes.
   - On startup, interrupted `running` jobs resume from saved chunks, `paused` stays paused,
-    `queued` stays queued. `SIGTERM` leaves a running job `running` for next-start resume.
+    `suspended` stays suspended, `queued` stays queued. `SIGTERM` leaves a running job `running`
+    for next-start resume.
 - **Media behavior rules.**
   - Automatic defaults: `mode=4x-3x`, `grain_preset=Classic35`, `input_pixels=native`.
   - Output canvas is source display geometry × mode scale (`4x`, `2x`, `3x`); static black bars
@@ -40,6 +44,8 @@ product contract. This file explains the repository structure and how to change 
   - `native` feeds native storage active pixels for anamorphic sources; `square` pre-normalizes
     to square-pixel display pixels. Reflect-pad model input to a multiple of 4 and crop back.
   - Deinterlace interlaced sources with `bwdif` before model input; leave progressive untouched.
+  - Convert explicitly tagged non-BT.709 primaries/transfer to BT.709 before model input, tone
+    mapping HDR PQ/HLG sources to SDR BT.709; leave BT.709 and untagged sources unchanged.
   - Raw RealViformer only — no pre-cleaning, deblocking, denoising or alternate upscalers.
     Preserve the optimized paths in `archs/` (`triton_ops.py`) and `model.py` (Triton ops,
     compiled step, CUDA graph, compiled SPyNet).
@@ -133,8 +139,8 @@ long upscale is running on the same GPU.
   `pipeline.frames.ffmpeg_frame_chunks`, `pipeline.AV1Writer`, `pipeline.mux_output` and
   `pipeline.verify_output`; keep those seams intact when refactoring.
 - Media regression tests are in `tests/test_media_regression.py` and are skipped unless
-  `REALVIFORMER_MEDIA_TESTS=1`. They verify real CLI/worker API jobs, pause/resume/cancel and
-  SIGKILL resume, bit-for-bit non-video stream/attachment preservation, track flags/chapters/tags,
+  `REALVIFORMER_MEDIA_TESTS=1`. They verify real CLI/worker API jobs, suspend/resume, pause/cancel
+  and SIGKILL resume, bit-for-bit non-video stream/attachment preservation, track flags/chapters/tags,
   optimized-vs-eager parity, chunk-boundary grain seed continuity, and quality metrics against
   pinned thresholds. Run them locally on a GPU-enabled machine before publishing a release;
   standard GitHub-hosted CI has no GPU. New real failures should get a fixture/regression case in

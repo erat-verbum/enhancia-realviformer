@@ -65,6 +65,18 @@ class JobspecTests(unittest.TestCase):
             self.config,
         )
         self.assertIsNone(disabled2.options.grain_preset)
+        nested_dir = self.output_dir / "pipeline" / "outputs"
+        nested_dir.mkdir(parents=True)
+        nested = resolve_submission(
+            {
+                "input": str(self.mkv),
+                "output": str(nested_dir / "nested.mkv"),
+            },
+            self.config,
+        )
+        self.assertEqual(
+            nested.output_path, (nested_dir / "nested.mkv").resolve()
+        )
 
     def test_input_validation(self):
         cases = [None, [], {}, {"input": ""}, {"input": "relative.mkv"},

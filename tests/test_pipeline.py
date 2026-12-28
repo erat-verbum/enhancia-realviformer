@@ -159,6 +159,62 @@ class PipelineStubTests(unittest.TestCase):
             checkpoints.manifest_path(self.checkpoint_dir).read_text()
         )
 
+    def test_manifest_records_explicit_non_bt709_color_conversion(self):
+        self.media.color_space = "bt470bg"
+        self.media.color_transfer = "bt470bg"
+        self.media.color_primaries = "bt470bg"
+        result = self.run_pipeline()
+        self.assertEqual(result.outcome, pipeline.RunOutcome.COMPLETED)
+        self.assertEqual(
+            self.manifest()["color_conversion"], ["bt470bg", "bt470bg"]
+        )
+        self.assertIsNone(self.manifest()["color_tone_map"])
+
+    def test_manifest_records_hdr_tone_mapping(self):
+        self.media.color_space = "bt2020nc"
+        self.media.color_transfer = "smpte2084"
+        self.media.color_primaries = "bt2020"
+        result = self.run_pipeline()
+        self.assertEqual(result.outcome, pipeline.RunOutcome.COMPLETED)
+        self.assertEqual(
+            self.manifest()["color_conversion"], ["bt2020", "smpte2084"]
+        )
+        self.assertEqual(self.manifest()["color_tone_map"], "hable")
+
+    def test_legacy_manifest_without_color_keys_resumes_bt709(self):
+        # Pre-color-conversion manifests lack both keys. Untagged/BT.709 jobs
+        # keep resuming because the expected values are None.
+        first = self.run_pipeline()
+        self.assertEqual(first.outcome, pipeline.RunOutcome.COMPLETED)
+        self.output_path.unlink()
+        manifest_file = checkpoints.manifest_path(self.checkpoint_dir)
+        legacy = json.loads(manifest_file.read_text())
+        legacy.pop("color_conversion", None)
+        legacy.pop("color_tone_map", None)
+        manifest_file.write_text(json.dumps(legacy))
+        resumed = self.run_pipeline()
+        self.assertEqual(resumed.outcome, pipeline.RunOutcome.COMPLETED)
+        self.assertEqual(resumed.chunks_reused, 3)
+        self.assertEqual(resumed.processed_frames, 0)
+
+    def test_legacy_manifest_without_color_keys_rejects_non_bt709(self):
+        # A legacy manifest for an explicit non-BT.709 source must be rejected
+        # so unconverted saved chunks cannot be mixed with converted ones.
+        self.media.color_transfer = "bt470bg"
+        self.media.color_primaries = "bt470bg"
+        self.media.color_space = "bt470bg"
+        first = self.run_pipeline()
+        self.assertEqual(first.outcome, pipeline.RunOutcome.COMPLETED)
+        self.output_path.unlink()
+        manifest_path = checkpoints.manifest_path(self.checkpoint_dir)
+        legacy = json.loads(manifest_path.read_text())
+        legacy.pop("color_conversion", None)
+        legacy.pop("color_tone_map", None)
+        manifest_path.write_text(json.dumps(legacy))
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_pipeline()
+        self.assertIn("color_conversion", str(ctx.exception))
+
     def test_runs_chunks_atomically_and_source_complete_rerun_reuses_chunks(self):
         result = self.run_pipeline()
         self.assertEqual(result.outcome, pipeline.RunOutcome.COMPLETED)
