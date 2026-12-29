@@ -32,8 +32,11 @@ product contract. This file explains the repository structure and how to change 
     in-flight chunk promptly, remove partial chunk/output files and terminate encoder/decoder
     subprocesses; previously completed chunks are kept for resume (cancel then removes all state
     via the worker). Cancel also works on a suspended job and removes its state.
-  - On suspend, pause, completion, failure, cancellation, shutdown or idle queue, release the model,
-    compiled/CUDA-graph buffers and GPU memory, and shut down all encoder/decoder processes.
+  - Run each worker job attempt in a dedicated child process (`job_process.py`) so the server parent
+    stays lightweight. On suspend, pause, completion, failure, cancellation, shutdown or idle queue,
+    the child exits and releases the model, compiled/CUDA-graph buffers, compile workers, GPU memory
+    and per-job RAM, and all encoder/decoder processes shut down. No model/CUDA/compile-worker
+    process remains while no job is active; keep direct CLI as a one-shot process.
   - On startup, interrupted `running` jobs resume from saved chunks, `paused` stays paused,
     `suspended` stays suspended, `queued` stays queued. `SIGTERM` leaves a running job `running`
     for next-start resume.
@@ -75,7 +78,7 @@ product contract. This file explains the repository structure and how to change 
 | Product contract | `REQUIREMENTS.md` |
 | User docs | `README.md` |
 | Shared engine | `enhancia_realviformer/pipeline.py`, `media.py`, `frames.py`, `model.py`, `writer.py`, `grain.py`, `checkpoints.py`, `progress.py` |
-| Worker lifecycle / queue | `enhancia_realviformer/jobs.py`, `control.py` |
+| Worker lifecycle / queue | `enhancia_realviformer/jobs.py`, `job_process.py`, `control.py` |
 | SQLite + paths/cleanup | `enhancia_realviformer/store.py`, `config.py` |
 | HTTP API | `enhancia_realviformer/api.py` |
 | CLI (server, direct upscale, client) | `enhancia_realviformer/cli.py`, `__main__.py`, `dvd_upscale.py` |

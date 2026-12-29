@@ -26,10 +26,12 @@ It is an internal worker and **never modifies the source MKV**.
 - **Cancel cleans up.** Cancelling a `queued` job marks it `cancelled` immediately. Cancelling a
   `running`, `paused` or `suspended` job stops promptly, removes temporary files, checkpoints and
   partial outputs, then marks it `cancelled`.
-- **Release memory when not running.** Inference and encoding processes run only while a job is
-  actively upscaling. On pause, suspend, completion, failure, cancellation or an empty queue they
-  shut down and per-job buffers are released, freeing GPU memory and RAM. Resume reloads the model
-  lazily; reload and compile time count as part of the resumed run.
+- **Release memory when not running.** Each job attempt runs in a dedicated child process under
+  the lightweight worker server. On pause, suspend, completion, failure, cancellation or shutdown
+  that process exits (after aborting encoder/decoder subprocesses), releasing the model, compiler
+  workers, CUDA context, GPU VRAM and per-job RAM. With no active job the container retains only
+  the small API/queue process and idle worker state, not model or CUDA residency. Resume reloads
+  the model lazily; reload and compile time count as part of the resumed run.
 - **Safe output.** Final files are written atomically and verified before publishing. A job never
   overwrites an existing file.
 
@@ -193,8 +195,8 @@ progress and exits non-zero on failure.
   - geometry and layout: SAR, active-picture crop, static bars, native vs square pixels, reflect
     padding, mode scales, interlace detection and BT.709 color-conversion decisions;
   - options and worker lifecycle: payload validation and status codes, FIFO order, suspend/resume
-    and its slot release, pause/cancel/delete, SQLite persistence, startup recovery and atomic
-    never-overwrite output;
+    and its slot release, pause/cancel/delete, SQLite persistence, startup recovery, per-job
+    subprocess isolation/idle memory release and atomic never-overwrite output;
   - chunk resume: completed chunks reused, in-flight work repeated, manifest mismatches rejected
     and stale grain tables removed;
   - grain presets: loading, case-insensitive selection, `Classic35` default and `None` disabling;
@@ -229,8 +231,9 @@ progress and exits non-zero on failure.
   `SvtAv1EncApp`, RealViformer weights and bundled grain presets. It needs no network access at
   runtime. Build inputs follow the rules below.
 - **GPU:** NVIDIA GPU required, with at least **12 GB VRAM** (RTX 4090 / 24 GB class tested at
-  roughly 9 GB). No CPU fallback. Inference GPU memory and workflow RAM are held only while a job is
-  actively running.
+  roughly 9 GB). No CPU fallback. Inference GPU memory and workflow RAM are held only while a job
+  child process is actively running; when idle, no model, compile-worker or CUDA process remains in
+  the worker container.
 - **Mounts:** `/input` read-only for source MKVs; `/output` read-write for results; `/state`
   read-write local persistent volume for the SQLite database, chunk checkpoints and work files.
 - **Ports:** `8080` for the control API. No model server port is exposed.

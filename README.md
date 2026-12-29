@@ -4,7 +4,10 @@ Dockerized single-GPU worker and direct CLI that upscales one video MKV with raw
 [RealViformer](https://github.com/Yuehan717/RealViformer) (4×) and writes a new AV1 10-bit MKV.
 It runs one job at a time, supports suspend/preemption with slot release, pause/resume/cancel,
 persists jobs and resumable chunk checkpoints in `/state`, preserves all non-video streams and
-metadata, enables AV1 film grain by default, and **never modifies the source MKV**.
+metadata, enables AV1 film grain by default, and **never modifies the source MKV**. The worker
+server keeps only the lightweight API/queue process resident: each job attempt runs in a fresh
+child process that exits when it completes, stops or fails, releasing its model, compiler and
+CUDA memory/VRAM while idle.
 
 - Product contract: [`REQUIREMENTS.md`](REQUIREMENTS.md)
 - Contributor / agent guide: [`AGENTS.md`](AGENTS.md)
@@ -152,9 +155,9 @@ python3 -m unittest discover -s tests -t . -v
 
 They cover geometry/layout math, BT.709 color-conversion decisions, grain presets and chunk seeds,
 submission validation, SQLite persistence, FIFO worker lifecycle with suspend-slot release and
-pause/resume/cancel/recovery, HTTP API and CLI paths, atomic never-overwrite publishing,
-utf-8/metadata edge cases, fixture fetch HTTP/checksum verification, and chunk-resume manifest
-handling with stubbed execution.
+pause/resume/cancel/recovery, per-job subprocess isolation and idle-memory release, HTTP API and
+CLI paths, atomic never-overwrite publishing, utf-8/metadata edge cases, fixture fetch
+HTTP/checksum verification, and chunk-resume manifest handling with stubbed execution.
 
 Real GPU media regression tests are opt-in and must be run locally on a GPU-enabled machine before
 publishing a release. Standard GitHub-hosted runners have no GPU. The machine needs a CUDA GPU,
@@ -214,6 +217,7 @@ enhancia_realviformer/
   checkpoints.py  resumable chunk manifest, completed chunks and state snapshots
   frames.py       ffmpeg frame streaming, keyframe seek and prefetch
   grain.py        grav1synth preset parsing and chunk grain tables
+  job_process.py  per-job child process isolation for idle memory/VRAM release
   jobs.py         single-worker FIFO manager and startup recovery
   jobspec.py      payload/path/option validation and defaults
   media.py        ffprobe metadata, active-picture geometry and layout math

@@ -5,8 +5,9 @@ import threading
 
 from .config import Config
 from .control import JobControl
-from .converter import RunOutcome, run_conversion
+from .converter import RunOutcome
 from .errors import ConflictError, NotFoundError
+from .job_process import run_conversion_process
 from .jobspec import resolve_submission
 from .store import JobStore
 
@@ -17,7 +18,7 @@ class JobManager:
     def __init__(self, config: Config, store: JobStore | None = None, converter=None):
         self.config = config
         self.store = store or JobStore(config)
-        self.converter = converter or run_conversion
+        self.converter = converter or run_conversion_process
         self._cond = threading.Condition(threading.RLock())
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None

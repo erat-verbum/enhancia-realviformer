@@ -1,6 +1,6 @@
 """Worker package for enhancia-realviformer."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # Keep all regenerated caches in one predictable location (the container points
 # REALVIFORMER_CACHE_DIR at the persistent /state volume).
